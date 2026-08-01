@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# lac-digest — what happened while you were away.
+#
+#   lac digest                 since this time yesterday
+#   lac digest --hours 12
+#   lac digest --json
+#   lac digest --mail me@example.com
+#
+# Designed for the morning after: what shipped, what is stuck, what it cost, and
+# the short list of things only a human can clear. One screen, no dashboard.
+#
+#   0 6 * * *  LAC_DSN=... lac digest --mail you@example.com
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+HOURS=24
+MAIL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --hours) HOURS="${2:-24}"; shift 2 ;;
+    --mail)  MAIL="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+lac_is_int "$HOURS" || { echo "✗ --hours must be a number" >&2; exit 2; }
+SINCE="now() - make_interval(hours => $HOURS)"
+
+if [ "${LAC_JSON:-0}" = 1 ]; then
+  sqj "SELECT
+        (SELECT count(*) FROM lac_tasks WHERE state='done'    AND done_at    >= $SINCE) AS shipped,
+        (SELECT count(*) FROM lac_tasks WHERE state='blocked' AND updated_at >= $SINCE) AS newly_blocked,
+        (SELECT count(*) FROM lac_tasks WHERE state='open')                             AS still_open,
+        (SELECT count(*) FROM lac_decisions WHERE resolved_at IS NULL)                  AS awaiting_you,
+        (SELECT COALESCE(sum(cost_micros),0)/1000000.0 FROM lac_costs WHERE at >= $SINCE) AS cost_usd,
+        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           SELECT id, title, lane_tag AS lane, owner, result
+             FROM lac_tasks WHERE state='done' AND done_at >= $SINCE
+             ORDER BY done_at DESC LIMIT 50) x)                                           AS done,
+        (SELECT COALESCE(json_agg(y), '[]') FROM (
+           SELECT id, question, kind, waiting_minutes
+             FROM lac_v_inbox ORDER BY priority, created_at) y)                         AS needs_you"
+  exit 0
+fi
+
+render() {
+  SHIPPED="$(sq1 "SELECT count(*) FROM lac_tasks WHERE state='done' AND done_at >= $SINCE;")"
+  BLOCKED="$(sq1 "SELECT count(*) FROM lac_tasks WHERE state='blocked';")"
+  OPEN="$(sq1 "SELECT count(*) FROM lac_tasks WHERE state='open';")"
+  ASKS="$(sq1 "SELECT count(*) FROM lac_decisions WHERE resolved_at IS NULL;")"
+  COST="$(sq1 "SELECT to_char(COALESCE(sum(cost_micros),0)/1000000.0,'FM999990.00') FROM lac_costs WHERE at >= $SINCE;" 2>/dev/null || echo '0.00')"
+
+  printf 'LACUNARI DIGEST — last %s hours (to %s)\n' "$HOURS" "$(date '+%Y-%m-%d %H:%M')"
+  printf '%s\n\n' "$(printf '=%.0s' $(seq 1 62))"
+  printf '  %s shipped · %s still open · %s blocked · %s waiting on you · $%s spent\n\n' \
+    "${SHIPPED:-0}" "${OPEN:-0}" "${BLOCKED:-0}" "${ASKS:-0}" "${COST:-0.00}"
+
+  # Departments before individual tasks: at any real size the per-task list is
+  # unreadable and the roll-up is the only thing a person can act on.
+  DEPTS="$(sq1 "SELECT count(*) FROM lac_v_tree WHERE depth IS NULL;" 2>/dev/null || echo 0)"
+  if [ "${DEPTS:-0}" != "0" ]; then
+    printf 'DEPARTMENTS\n'
+    sq1 "SELECT '  ' || rpad(left(title, 30), 32)
+              -- One percent sign. This SQL goes to psql via sq1 and is never
+              -- passed through printf, so '%%' printed a literal double
+              -- percent in every digest that had a department to report.
+              || rpad(COALESCE(pct_done, 0) || '%', 7)
+              || rpad(done || '/' || descendants, 12)
+              || CASE WHEN blocked > 0 THEN blocked || ' blocked  ' ELSE '' END
+              || CASE WHEN cost > 0 THEN '\$' || cost ELSE '' END
+           FROM lac_v_tree WHERE depth IS NULL
+          ORDER BY needs_human DESC, pct_done NULLS FIRST LIMIT 15;"
+    echo
+  fi
+
+  if [ "${SHIPPED:-0}" != "0" ]; then
+    printf 'SHIPPED\n'
+    sq1 "SELECT '  #' || id || '  [' || lane_tag || ']  ' || left(title, 52)
+              || CASE WHEN owner IS NOT NULL THEN '  (' || owner || ')' ELSE '' END
+           FROM lac_tasks
+          WHERE state='done' AND done_at >= $SINCE
+          ORDER BY done_at DESC LIMIT $( [ "${DEPTS:-0}" != "0" ] && echo 10 || echo 25 );"
+    echo
+  fi
+
+  # The part that matters: things no agent can clear.
+  NEEDS="$(sq1 "SELECT count(*) FROM lac_v_inbox;" 2>/dev/null || echo 0)"
+  if [ "${NEEDS:-0}" != "0" ]; then
+    printf 'NEEDS YOU  (nothing moves on these until a human acts)\n'
+    sq1 "SELECT '  ' || rpad(kind, 14) || '#' || rpad(id::text, 5)
+              || rpad(CASE WHEN waiting_minutes >= 60
+                           THEN (waiting_minutes/60) || 'h' ELSE waiting_minutes || 'm' END, 6)
+              || left(question, 46)
+           FROM lac_v_inbox ORDER BY priority, created_at LIMIT 15;"
+    echo
+    sq1 "SELECT '  → ' || left(COALESCE(detail,'(no detail recorded)'), 92)
+           FROM lac_v_inbox ORDER BY priority, created_at LIMIT 1;"
+    echo
+  fi
+
+  STALE="$(sq1 "SELECT count(*) FROM lac_v_board WHERE is_stale;" 2>/dev/null || echo 0)"
+  if [ "${STALE:-0}" != "0" ]; then
+    printf 'STALLED  (claimed but silent — the keeper will release these)\n'
+    sq1 "SELECT '  #' || id || '  ' || COALESCE(owner,'?') || '  silent ' || silent_minutes || 'm  ' || left(title,40)
+           FROM lac_v_board WHERE is_stale ORDER BY silent_minutes DESC LIMIT 10;"
+    echo
+  fi
+
+  SPEND="$(sq1 "SELECT count(*) FROM lac_costs WHERE at >= $SINCE;" 2>/dev/null || echo 0)"
+  if [ "${SPEND:-0}" != "0" ]; then
+    printf 'SPEND\n'
+    sq1 "SELECT '  ' || rpad(COALESCE(lane,'(none)'), 16)
+              || rpad('$' || to_char(sum(cost_micros)/1000000.0, 'FM999990.0000'), 12)
+              || count(DISTINCT task_id) || ' task(s)'
+           FROM lac_costs WHERE at >= $SINCE GROUP BY lane ORDER BY sum(cost_micros) DESC;"
+    EXH="$(sq1 "SELECT string_agg(scope, ', ') FROM lac_budgets b
+                 WHERE lac_spent_today(b.scope) >= b.daily_micros;" 2>/dev/null || true)"
+    [ -n "$EXH" ] && printf '\n  ⚠ budget exhausted, work stopped: %s\n' "$EXH"
+    echo
+  fi
+
+  if [ "${SHIPPED:-0}" = "0" ] && [ "${NEEDS:-0}" = "0" ]; then
+    printf 'Nothing happened. If that is a surprise, check:\n'
+    printf '  lac doctor        is a worker running, and is the keeper on cron?\n\n'
+  fi
+}
+
+if [ -n "$MAIL" ]; then
+  BODY="$(render)"
+  if command -v mail >/dev/null 2>&1; then
+    printf '%s\n' "$BODY" | mail -s "Lacunari digest: ${BODY##*LACUNARI DIGEST}" "$MAIL" 2>/dev/null \
+      || printf '%s\n' "$BODY" | mail -s "Lacunari digest" "$MAIL"
+    echo "✓ digest sent to $MAIL"
+  else
+    echo "✗ no 'mail' command available — printing instead" >&2
+    printf '%s\n' "$BODY"
+  fi
+else
+  render
+fi

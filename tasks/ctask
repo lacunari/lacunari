@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+# ctask — the durable task store (table: lac_tasks).
+#
+# Work outlives the agent doing it. Raise a task, claim it atomically, heartbeat
+# while you work, and finish or block it. If your process dies mid-task, the
+# keeper releases the claim and someone else picks it up — nothing is lost
+# because nothing lived only in a session's memory.
+#
+#   ctask add <lane> "title" ["detail"] [priority]   insert an open task, print id
+#   ctask list [lane]                                 open / claimed / blocked
+#   ctask mine                                        what you have claimed
+#   ctask search <text> [lane]                        find by title or detail
+#   ctask show <id>                                   one task in full
+#   ctask ext <src> <id>         upstream id → task id (for connectors)
+#   ctask release <id> [why]     give back a claim you cannot finish
+#   ctask partial <id> "…"       record what got done, file the rest
+#   ctask paths <id> <path...>   declare what a task will touch (locks it)
+#   ctask holds                  who is holding which path right now
+#   ctask claim <id>                                  atomic claim
+#   ctask beat  <id>                                  heartbeat while working
+#   ctask done  <id> ["result"]                       mark done
+#   ctask block <id> "reason"                         mark blocked
+#   ctask reopen <id>                                 blocked or done -> open
+#   ctask assign <id> <agent>                         hand it to someone
+#   ctask prio <id> <n>                               change priority
+#   ctask sub <parent> <lane> "title"                 add a child task
+#   ctask tree [id]                                   departments, or one subtree
+#   ctask dep <id> needs <ids>                        wait for other tasks
+#   ctask ready                                       what you could claim right now
+#
+# Add --json to any read command for machine-readable output.
+# Identify yourself with LAC_NAME (e.g. export LAC_NAME=ada-researcher).
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+LIST_COLS="id, state, lane_tag AS lane, priority AS prio, COALESCE(owner,'-') AS owner,
+           to_char(heartbeat_at,'MM-DD HH24:MI') AS last_beat, left(title,60) AS title"
+JSON_COLS="id, state, lane_tag AS lane, priority, owner, raised_by, title, detail,
+           blocker, result, created_at, claimed_at, heartbeat_at, done_at"
+
+CMD="${1:-}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  add)
+    LANE="${1:-}"; TITLE="${2:-}"; DETAIL="${3:-}"; PRIO="${4:-5}"
+    if [ -z "$LANE" ] || [ -z "$TITLE" ]; then
+      echo 'usage: ctask add <lane> "title" ["detail"] [priority]' >&2; exit 1; fi
+    lac_is_int "$PRIO" || { echo "✗ priority must be an integer (got: $PRIO)" >&2; exit 1; }
+    lac_need_name || exit 3
+    ID="$(sq1 "INSERT INTO lac_tasks(title,detail,lane_tag,priority,raised_by)
+               VALUES (:'t', :'d', :'l', :p, :'r') RETURNING id;" \
+              -v t="$TITLE" -v d="$DETAIL" -v l="$LANE" -v p="$PRIO" -v r="$LAC_NAME")"
+    [ -n "$ID" ] && echo "✓ task #$ID added to lane $LANE (priority $PRIO)" || { echo "✗ add failed" >&2; exit 1; }
+    ;;
+
+  list)
+    LANE="${1:-}"
+    WHERE="state IN ('open','claimed','blocked') AND (:'lane' = '' OR lane_tag = :'lane')"
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT $JSON_COLS FROM lac_tasks WHERE $WHERE
+            ORDER BY (state='blocked') DESC, priority ASC, created_at ASC" -v lane="$LANE"
+    else
+      sq "SELECT $LIST_COLS FROM lac_tasks WHERE $WHERE
+           ORDER BY (state='blocked') DESC, priority ASC, created_at ASC;" -v lane="$LANE"
+    fi
+    ;;
+
+  mine)
+    lac_need_name || exit 3
+    WHERE="owner = :'me' AND state IN ('claimed','blocked')"
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT $JSON_COLS FROM lac_tasks WHERE $WHERE ORDER BY priority, created_at" -v me="$LAC_NAME"
+    else
+      sq "SELECT $LIST_COLS FROM lac_tasks WHERE $WHERE ORDER BY priority, created_at;" -v me="$LAC_NAME"
+    fi
+    ;;
+
+  search)
+    TERM_="${1:-}"; LANE="${2:-}"
+    [ -z "$TERM_" ] && { echo 'usage: ctask search <text> [lane]' >&2; exit 1; }
+    # ILIKE with the term bound as a parameter — the wildcards are added in SQL so
+    # a term containing % or _ cannot widen the search unexpectedly.
+    WHERE="(title ILIKE '%' || replace(replace(:'q','%','\%'),'_','\_') || '%'
+            OR COALESCE(detail,'') ILIKE '%' || replace(replace(:'q','%','\%'),'_','\_') || '%')
+           AND (:'lane' = '' OR lane_tag = :'lane')"
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT $JSON_COLS FROM lac_tasks WHERE $WHERE ORDER BY id DESC LIMIT 100" -v q="$TERM_" -v lane="$LANE"
+    else
+      sq "SELECT $LIST_COLS FROM lac_tasks WHERE $WHERE ORDER BY id DESC LIMIT 100;" -v q="$TERM_" -v lane="$LANE"
+    fi
+    ;;
+
+  sub)
+    # ctask sub <parent> <lane> "title" ["detail"] [priority] — a child task
+    PARENT="${1:-}"; LANE="${2:-}"; TITLE="${3:-}"; DETAIL="${4:-}"; PRIO="${5:-5}"
+    if ! lac_is_int "${PARENT:-}" || [ -z "$LANE" ] || [ -z "$TITLE" ]; then
+      echo 'usage: ctask sub <parent-id> <lane> "title" ["detail"] [priority]' >&2; exit 1; fi
+    lac_is_int "$PRIO" || { echo "✗ priority must be an integer" >&2; exit 1; }
+    lac_need_name || exit 3
+    ID="$(sq1 "INSERT INTO lac_tasks(title,detail,lane_tag,priority,raised_by,parent_id)
+               VALUES (:'t', :'d', :'l', :p, :'r', :parent) RETURNING id;" \
+              -v t="$TITLE" -v d="$DETAIL" -v l="$LANE" -v p="$PRIO" -v r="$LAC_NAME" -v parent="$PARENT")" || exit 1
+    [ -n "$ID" ] && echo "✓ task #$ID added under #$PARENT (lane $LANE, priority $PRIO)" \
+      || { echo "✗ add failed" >&2; exit 1; }
+    ;;
+
+  tree)
+    # ctask tree [id] — the department view, or one subtree
+    ID="${1:-}"
+    if [ -z "$ID" ]; then
+      # Top-level nodes that contain work.
+      if [ "${LAC_JSON:-0}" = 1 ]; then
+        sqj "SELECT * FROM lac_v_tree WHERE depth IS NULL ORDER BY pct_done, id"
+      else
+        sq "SELECT id, left(title,34) AS department, descendants AS tasks, done, ready,
+                   claimed, blocked, pct_done AS pct, cost, workers
+              FROM lac_v_tree WHERE depth IS NULL ORDER BY pct_done NULLS FIRST, id;"
+      fi
+      exit 0
+    fi
+    lac_is_int "$ID" || { echo 'usage: ctask tree [id]' >&2; exit 1; }
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT id, title, state, lane_tag AS lane, priority, owner, parent_id,
+                  array_length(tree_path,1) AS depth, deps_unmet
+             FROM lac_tasks
+            WHERE id = :id OR :id = ANY(tree_path)
+            ORDER BY tree_path, priority, id"
+      exit 0
+    fi
+    sq "SELECT id, state, lane_tag AS lane, priority AS prio, COALESCE(owner,'-') AS owner,
+               repeat('  ', COALESCE(array_length(tree_path,1),0) - :depth0)
+                 || CASE WHEN deps_unmet > 0 THEN '· ' ELSE '' END
+                 || left(title, 50) AS title
+          FROM lac_tasks
+         WHERE id = :id OR :id = ANY(tree_path)
+         ORDER BY tree_path, priority, id;" \
+       -v id="$ID" \
+       -v depth0="$(sq1 "SELECT COALESCE(array_length(tree_path,1),0) FROM lac_tasks WHERE id = :id;" -v id="$ID")"
+    ;;
+
+  dep)
+    # ctask dep <id> needs <id>[,<id>...]   |   ctask dep <id> clear
+    ID="${1:-}"; VERB="${2:-}"; ON="${3:-}"
+    if ! lac_is_int "${ID:-}" || [ -z "$VERB" ]; then
+      echo 'usage: ctask dep <id> needs <id>[,<id>…]   |   ctask dep <id> clear' >&2; exit 1; fi
+    case "$VERB" in
+      needs)
+        [ -z "$ON" ] && { echo 'usage: ctask dep <id> needs <id>[,<id>…]' >&2; exit 1; }
+        echo "$ON" | grep -qE '^[0-9]+(,[0-9]+)*$' || { echo "✗ dependencies must be task ids: $ON" >&2; exit 1; }
+        OUT="$(sq1 "UPDATE lac_tasks
+                       SET depends_on = (
+                             SELECT COALESCE(array_agg(DISTINCT x::int), '{}')
+                               FROM unnest(depends_on || string_to_array(:'on', ',')::int[]) AS x),
+                           updated_at = now()
+                     WHERE id = :id RETURNING array_to_string(depends_on, ', ');" -v id="$ID" -v on="$ON")" || exit 1
+        [ -n "$OUT" ] && echo "✓ #$ID now waits on: $OUT" || { echo "✗ no task #$ID" >&2; exit 1; }
+        ;;
+      clear)
+        OUT="$(sq1 "UPDATE lac_tasks SET depends_on='{}', updated_at=now()
+                     WHERE id = :id RETURNING id;" -v id="$ID")"
+        [ -n "$OUT" ] && echo "✓ #$ID has no dependencies" || { echo "✗ no task #$ID" >&2; exit 1; }
+        ;;
+      *) echo 'usage: ctask dep <id> needs <id>[,<id>…]   |   ctask dep <id> clear' >&2; exit 1 ;;
+    esac
+    ;;
+
+  ready)
+    # What could actually be worked right now: open, deps met, caps satisfied.
+    lac_need_name || exit 3
+    sq "SELECT $LIST_COLS FROM lac_tasks
+         WHERE state='open' AND deps_unmet = 0
+           AND (requires = '{}' OR lac_caps_met(id, :'me'))
+         ORDER BY priority, created_at LIMIT 200;" -v me="$LAC_NAME"
+    ;;
+
+  reopen)
+    ID="${1:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask reopen <id>' >&2; exit 1; }
+    OUT="$(sq1 "UPDATE lac_tasks
+                   SET state='open', owner=NULL, claimed_at=NULL, heartbeat_at=NULL,
+                       blocker=NULL, updated_at=now()
+                 WHERE id = :id AND state IN ('blocked','done') RETURNING id;" -v id="$ID")"
+    [ -n "$OUT" ] && echo "✓ reopened #$ID" \
+      || { echo "✗ #$ID is not blocked or done (nothing to reopen)" >&2; exit 1; }
+    ;;
+
+  assign)
+    ID="${1:-}"; TO="${2:-}"
+    if ! lac_is_int "${ID:-}" || [ -z "$TO" ]; then
+      echo 'usage: ctask assign <id> <agent>' >&2; exit 1; fi
+    # Assigning is a claim on someone else's behalf, so it takes the task out of
+    # 'open' the same way — otherwise two people could still both pick it up.
+    OUT="$(sq1 "UPDATE lac_tasks
+                   SET owner=:'to', state='claimed', claimed_at=now(), heartbeat_at=now(), updated_at=now()
+                 WHERE id = :id AND state IN ('open','claimed') RETURNING id;" -v to="$TO" -v id="$ID")"
+    [ -n "$OUT" ] && echo "✓ #$ID assigned to $TO" \
+      || { echo "✗ #$ID cannot be assigned (done, blocked, or missing)" >&2; exit 1; }
+    ;;
+
+  prio)
+    ID="${1:-}"; N="${2:-}"
+    if ! lac_is_int "${ID:-}" || ! lac_is_int "${N:-}"; then
+      echo 'usage: ctask prio <id> <n>   (lower = more urgent)' >&2; exit 1; fi
+    OUT="$(sq1 "UPDATE lac_tasks SET priority = :p, updated_at=now()
+                 WHERE id = :id RETURNING id;" -v p="$N" -v id="$ID")"
+    [ -n "$OUT" ] && echo "✓ #$ID priority set to $N" || { echo "✗ no task #$ID" >&2; exit 1; }
+    ;;
+
+  show)
+    ID="${1:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask show <id>' >&2; exit 1; }
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT $JSON_COLS FROM lac_tasks WHERE id = :id" -v id="$ID"; exit 0
+    fi
+    sq "SELECT id, state, lane_tag AS lane, priority, COALESCE(owner,'-') AS owner,
+               raised_by, COALESCE(blocker,'-') AS blocker,
+               to_char(created_at,'YYYY-MM-DD HH24:MI') AS created,
+               to_char(heartbeat_at,'YYYY-MM-DD HH24:MI') AS last_beat,
+               title, COALESCE(detail,'') AS detail
+          FROM lac_tasks WHERE id = :id;" -v id="$ID" -x
+    ;;
+
+  paths)
+    # Declare what a task will touch, so claiming it locks those paths.
+    #   ctask paths 12 core/auth.py core/session.py
+    #   ctask paths 12 --read docs/DESIGN.md      (readers do not block readers)
+    ID="${1:-}"; shift 2>/dev/null || true
+    lac_is_int "$ID" || { echo 'usage: ctask paths <id> [--read|--write] <path...>' >&2; exit 1; }
+    MODE="write"; PATHS=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --read)  MODE="read";  shift ;;
+        --write) MODE="write"; shift ;;
+        *) PATHS+=("$1"); shift ;;
+      esac
+    done
+    if [ "${#PATHS[@]}" -eq 0 ]; then
+      sq "SELECT path, mode FROM lac_task_paths WHERE task_id = :id ORDER BY path;" -v id="$ID"
+      exit 0
+    fi
+    for p in "${PATHS[@]}"; do
+      sq1 "INSERT INTO lac_task_paths (task_id, path, mode) VALUES (:id, :'p', :'m')
+           ON CONFLICT (task_id, path) DO UPDATE SET mode = excluded.mode;" \
+          -v id="$ID" -v p="$p" -v m="$MODE" >/dev/null || exit 1
+    done
+    printf '✓ #%s will %s %s path(s)\n' "$ID" "$MODE" "${#PATHS[@]}"
+    # Say immediately if this makes the task unclaimable — finding out at claim
+    # time, after queueing behind it, is the annoying version.
+    C="$(sq1 "SELECT string_agg(path || ' → #' || holder_task || ' (' || holder || ')', ', ')
+                FROM lac_path_conflicts(:id);" -v id="$ID" 2>/dev/null || true)"
+    [ -n "$C" ] && echo "  currently blocked on: $C"
+    exit 0 ;;
+
+  holds)
+    # Who is holding what, right now.
+    sq "SELECT path, mode, task_id AS task, owner, left(title, 40) AS working_on
+          FROM lac_v_path_holders ORDER BY path;"
+    exit 0 ;;
+
+  ext)
+    # Resolve an upstream id to a task id. Any connector doing a second pass —
+    # declaring paths, wiring dependencies — needs this, and without it the
+    # obvious approach is to grep `list --json`, which does not expose
+    # external_id and therefore silently finds nothing.
+    SRC="${1:-}"; EID="${2:-}"
+    [ -z "$SRC" ] || [ -z "$EID" ] && { echo 'usage: ctask ext <source> <external-id>' >&2; exit 1; }
+    OUT="$(sq1 "SELECT id FROM lac_tasks WHERE source = :'s' AND external_id = :'e';" \
+           -v s="$SRC" -v e="$EID")"
+    [ -z "$OUT" ] && { echo "✗ no task from $SRC with id $EID" >&2; exit 1; }
+    echo "$OUT"
+    exit 0 ;;
+
+  partial)
+    # The third outcome. A task has only ever had two: done, or not done. Real
+    # work stops in the middle constantly — the migration is written but not the
+    # rollback, three of five endpoints are ported, the refactor is done except
+    # for the tests. Forcing that into "done" loses the remainder silently, and
+    # into "release" throws away everything that was achieved.
+    #
+    # So: record what WAS finished against the original (its cost, attestations
+    # and audit stay attached to the work that actually happened), and file the
+    # remainder as its own claimable task on the same goal — so the roadmap
+    # keeps showing this as unfinished rather than quietly counting it complete.
+    ID="${1:-}"; DID="${2:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask partial <id> "<what got done>" [--remaining "<what is left>"]' >&2; exit 1; }
+    [ -z "$DID" ] && { echo 'usage: ctask partial <id> "<what got done>" [--remaining "<what is left>"]' >&2; exit 1; }
+    shift 2 2>/dev/null || true
+    lac_need_name || exit 3
+    LEFT=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --remaining|--left) LEFT="${2:-}"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -z "$LEFT" ] && LEFT="Finish what #$ID started"
+
+    OWNER="$(sq1 "SELECT COALESCE(owner,'') FROM lac_tasks WHERE id = :id AND state='claimed';" -v id="$ID")"
+    if [ "$OWNER" != "$LAC_NAME" ]; then
+      echo "✗ #$ID is not claimed by you — only the worker that did the work can report on it" >&2
+      exit 1
+    fi
+
+    # One statement: close the original with its partial result and create the
+    # successor inheriting everything that made the original routable — goal,
+    # parent, lane, priority, required capabilities. A remainder that lands in a
+    # different lane, or without the capability requirement, is a remainder
+    # nobody qualified will ever pick up.
+    NEW="$(sq1 "WITH closed AS (
+                  UPDATE lac_tasks
+                     SET state='done', done_at=now(), updated_at=now(),
+                         result = COALESCE(result || E'\n', '') || 'PARTIAL: ' || :'d'
+                   WHERE id = :id AND state='claimed' AND owner = :'o'
+                RETURNING lane_tag, priority, goal_id, parent_id, requires, title
+                )
+                INSERT INTO lac_tasks (title, detail, lane_tag, priority, raised_by,
+                                         state, goal_id, parent_id, requires)
+                SELECT left(:'l', 180),
+                       'Continues #' || :'id'::text || E'.\n\nAlready done: ' || :'d',
+                       lane_tag, priority, :'o', 'open', goal_id, parent_id, requires
+                  FROM closed
+                RETURNING id;" -v id="$ID" -v d="$DID" -v l="$LEFT" -v o="$LAC_NAME")"
+
+    if [ -z "$NEW" ]; then
+      echo "✗ could not record partial progress on #$ID" >&2; exit 1
+    fi
+    # The remainder almost always touches the same files, so carry the
+    # declarations over rather than making someone remember to.
+    sq1 "INSERT INTO lac_task_paths (task_id, path, mode)
+         SELECT :'n'::int, path, mode FROM lac_task_paths WHERE task_id = :id
+         ON CONFLICT DO NOTHING;" -v n="$NEW" -v id="$ID" >/dev/null 2>&1 || true
+
+    echo "✓ #$ID recorded as partially done"
+    echo "  remainder filed as #$NEW — open, same goal, same lane, paths carried over"
+    G="$(sq1 "SELECT goal_id FROM lac_tasks WHERE id = :'n'::int;" -v n="$NEW" 2>/dev/null || true)"
+    [ -n "${G:-}" ] && echo "  goal #$G still shows outstanding work, which is the point"
+    exit 0 ;;
+
+  release)
+    # Give back a claim you cannot finish. Without this the only way out of a
+    # claim was to finish it, block it, or die and wait for the keeper — and
+    # now that a claim also holds the task's PATHS, "wait to be reaped" means
+    # holding files hostage for the whole stale window.
+    ID="${1:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask release <id> [reason]' >&2; exit 1; }
+    lac_need_name || exit 3
+    WHY="${2:-}"
+    # Only your own claim. Taking work off someone else is an admin action and
+    # should look like one, not like a typo that succeeded.
+    OUT="$(sq1 "UPDATE lac_tasks
+                   SET state='open', owner=NULL, claimed_at=NULL, heartbeat_at=NULL,
+                       updated_at=now(),
+                       detail = CASE WHEN NULLIF(:'w','') IS NULL THEN detail
+                                     ELSE COALESCE(detail,'') || E'\n\n[released by ' ||
+                                          :'o' || ': ' || :'w' || ']' END
+                 WHERE id = :id AND state='claimed' AND owner = :'o'
+             RETURNING id;" -v id="$ID" -v o="$LAC_NAME" -v w="$WHY")"
+    if [ -n "$OUT" ]; then
+      echo "✓ released #$ID — it is open again"
+      HELD="$(sq1 "SELECT count(*) FROM lac_task_paths WHERE task_id = :id;" -v id="$ID" 2>/dev/null || echo 0)"
+      [ "${HELD:-0}" -gt 0 ] && echo "  and freed ${HELD} path(s) for whoever takes it next"
+      exit 0
+    fi
+    ST="$(sq1 "SELECT state || '|' || COALESCE(owner,'nobody') FROM lac_tasks WHERE id = :id;" -v id="$ID")"
+    case "${ST%%|*}" in
+      "")       echo "✗ no task #$ID" >&2 ;;
+      claimed)  echo "✗ #$ID is claimed by ${ST#*|}, not you — ask them, or use ctask reopen as an admin" >&2 ;;
+      *)        echo "✗ #$ID is ${ST%%|*}, not claimed — nothing to release" >&2 ;;
+    esac
+    exit 1 ;;
+
+  claim)
+    ID="${1:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask claim <id>' >&2; exit 1; }
+    lac_need_name || exit 3
+    # The claim condition lives in lac_claimable() when the fleet schema is
+    # present, so ctask, the worker and the drainer cannot drift apart. Falls
+    # back to the plain open-state check when it isn't.
+    if [ -n "$(sq1 "SELECT to_regprocedure('lac_claimable(integer,text)');" 2>/dev/null)" ]; then
+      GUARD="AND lac_claimable(id, :'o')"
+    else
+      GUARD=""
+    fi
+    OUT="$(sq1 "UPDATE lac_tasks
+                   SET state='claimed', owner=:'o', claimed_at=now(), heartbeat_at=now(), updated_at=now()
+                 WHERE id = :id AND state='open' $GUARD
+             RETURNING id || '|' || owner;" -v o="$LAC_NAME" -v id="$ID")"
+    if [ -n "$OUT" ]; then
+      echo "✓ claimed #$ID as ${OUT#*|}"
+      exit 0
+    fi
+    # Unmet dependencies and missing capabilities are the two new ways a claim
+    # can fail on a task that is genuinely open. Say which.
+    PENDING="$(sq1 "SELECT array_to_string(lac_deps_pending(:id), ', ');" -v id="$ID" 2>/dev/null || true)"
+    if [ -n "$PENDING" ]; then
+      echo "✗ #$ID is waiting on task(s): $PENDING" >&2
+      exit 1
+    fi
+    NEEDS="$(sq1 "SELECT array_to_string(requires, ', ') FROM lac_tasks
+                   WHERE id = :id AND requires <> '{}'
+                     AND NOT lac_caps_met(:id, :'o');" -v id="$ID" -v o="$LAC_NAME" 2>/dev/null || true)"
+    if [ -n "$NEEDS" ]; then
+      echo "✗ #$ID requires capabilities you do not advertise: $NEEDS" >&2
+      echo "  Add them:  cagent register $LAC_NAME --owner <you> --caps $NEEDS" >&2
+      exit 1
+    fi
+    # A path someone else is holding. Naming the task and the person is the
+    # whole point — "claim failed" sends people hunting for a race, whereas
+    # "bob has core/auth.py on #12" tells them to go and talk to bob.
+    HELD="$(sq1 "SELECT string_agg(path || ' (held by ' || holder ||
+                        ' on #' || holder_task || ')', E'\n      ')
+                   FROM lac_path_conflicts(:id);" -v id="$ID" 2>/dev/null || true)"
+    if [ -n "$HELD" ]; then
+      echo "✗ #$ID touches paths that are already claimed:" >&2
+      printf '      %s\n' "$HELD" >&2
+      echo "  It becomes claimable when they finish. Meanwhile:  ctask next" >&2
+      exit 1
+    fi
+    # Zero rows updated has three very different causes, and saying "already
+    # claimed" for all of them sends people hunting for a race that never
+    # happened. Row-level security makes a forbidden row simply invisible to the
+    # UPDATE, so distinguish the cases before reporting.
+    STATE="$(sq1 "SELECT state || '|' || COALESCE(owner,'') || '|' || lane_tag FROM lac_tasks WHERE id = :id;" -v id="$ID")"
+    if [ -z "$STATE" ]; then
+      echo "✗ #$ID does not exist" >&2
+    elif [ "${STATE%%|*}" = "open" ]; then
+      LANE="${STATE##*|}"
+      echo "✗ #$ID is open but you are not permitted on lane '$LANE'" >&2
+      echo "  Ask an administrator:  lac-admin perms ${LAC_NAME} <lanes>" >&2
+    else
+      OWNER="${STATE#*|}"; OWNER="${OWNER%|*}"
+      echo "✗ #$ID is ${STATE%%|*}${OWNER:+ (owner: $OWNER)} — not claimable" >&2
+    fi
+    exit 1
+    ;;
+
+  beat)
+    ID="${1:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask beat <id>' >&2; exit 1; }
+    OUT="$(sq1 "UPDATE lac_tasks SET heartbeat_at=now(), updated_at=now()
+                 WHERE id = :id AND state='claimed' RETURNING id;" -v id="$ID")"
+    [ -n "$OUT" ] && echo "✓ beat #$ID" || { echo "✗ #$ID is not a claimed task" >&2; exit 1; }
+    ;;
+
+  done)
+    ID="${1:-}"; RESULT="${2:-}"
+    lac_is_int "$ID" || { echo 'usage: ctask done <id> ["result"]' >&2; exit 1; }
+    OUT="$(sq1 "UPDATE lac_tasks
+                   SET state='done', updated_at=now(), done_at=now(),
+                       result = COALESCE(NULLIF(:'res',''), result)
+                 WHERE id = :id AND state <> 'done' RETURNING id;" -v id="$ID" -v res="$RESULT")"
+    [ -n "$OUT" ] && echo "✓ done #$ID" || { echo "✗ #$ID already done or missing" >&2; exit 1; }
+    ;;
+
+  block)
+    ID="${1:-}"; REASON="${2:-}"
+    if ! lac_is_int "${ID:-}" || [ -z "$REASON" ]; then
+      echo 'usage: ctask block <id> "reason"' >&2; exit 1; fi
+    OUT="$(sq1 "UPDATE lac_tasks SET state='blocked', blocker=:'b', updated_at=now()
+                 WHERE id = :id AND state <> 'done' RETURNING id;" -v b="$REASON" -v id="$ID")"
+    [ -n "$OUT" ] && echo "✓ blocked #$ID: $REASON" || { echo "✗ #$ID not blockable (done or missing)" >&2; exit 1; }
+    ;;
+
+  *)
+    sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+    ;;
+esac

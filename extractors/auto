@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# extractors/auto — turn a file into plain text, using whatever this box has.
+#
+#   extractors/auto <file> [media-type]      text on stdout, or nothing
+#
+# Dispatches to a specialist by type, and each may ALSO write structured
+# metadata as "key<TAB>value" lines to $LAC_META_FILE — the same idiom the
+# executors use for $LAC_COST_FILE.
+#
+# Same shape as executors/ and observers/: a small program with one job, so a
+# better OCR later is a one-line change rather than a refactor. Print nothing
+# and exit 0 when there is no text to get — a scan with no OCR installed is not
+# an error, it is a document waiting for a tool you have not installed yet.
+set -u
+F="${1:-}"; MEDIA="${2:-}"
+[ -f "$F" ] || exit 0
+[ -z "$MEDIA" ] && MEDIA="$(file --mime-type -b "$F" 2>/dev/null || echo application/octet-stream)"
+
+# Cap the output. A 900-page OCR dump makes the row unwieldy and the search
+# snippets useless; the first ~200k characters are what people actually search.
+CAP="${LAC_TEXT_CAP:-200000}"
+emit() { head -c "$CAP"; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Anything that looks like source or structured data goes to the code extractor,
+# which pulls out symbols, imports and language as well as the text.
+NAME="$(basename "${LAC_ORIGINAL_NAME:-$F}")"
+case "$NAME" in
+  *.py|*.sh|*.bash|*.sql|*.js|*.mjs|*.ts|*.go|*.rs|*.rb|*.java|*.c|*.h|*.json|*.yml|*.yaml|\
+  *.toml|*.conf|*.cfg|*.ini)
+    # Source code goes to `code` and stops there. Running entity extraction over
+    # a program finds "Engine", "Postgres" and every capitalised identifier and
+    # calls them people — which poisons the web for a codebase, where the real
+    # entities are symbols and those are already facets.
+    exec "$HERE/code" "$F" "$MEDIA" ;;
+esac
+
+# Extension is not the only way a file admits to being code, and on a real
+# codebase it is not even the common one: every CLI in bin/, every extractor and
+# every planner here is an extensionless file with a shebang. Indexing this repo
+# routed all of them to the prose path, and the top "entity" producers came out
+# as lac-doc, exif and offline — with quoted SQL catalogued as artwork.
+if head -c 2 "$F" 2>/dev/null | grep -q '^#!'; then
+  exec "$HERE/code" "$F" "$MEDIA"
+fi
+
+# Prose gets one more pass: who and what it is about. The text is produced
+# first, then entity extraction runs over THAT, because a PDF or a .docx is not
+# text until a specialist has made it so.
+TEXTOUT="$(mktemp)"
+trap 'rm -f "$TEXTOUT"' EXIT
+finish() {
+  if [ "${LAC_NO_ENTITIES:-0}" != 1 ] && [ -s "$TEXTOUT" ] && [ -x "$HERE/entities" ]; then
+    "$HERE/entities" "$TEXTOUT" "text/plain" >/dev/null 2>&1 || true
+  fi
+  cat "$TEXTOUT"
+  exit 0
+}
+
+case "$NAME" in
+  # .txt and .md are prose that happens to live in a repo. They want the code
+  # extractor's language and line facets AND entity extraction — a corpus of
+  # .txt transcripts routed to `code` alone produced an entirely empty web.
+  *.txt|*.md|*.markdown|*.rst)
+    "$HERE/code" "$F" "$MEDIA" > "$TEXTOUT"
+    finish ;;
+esac
+
+case "$MEDIA" in
+  text/*|application/json|application/xml|application/x-sh|application/javascript|application/csv)
+    emit < "$F" > "$TEXTOUT" ;;
+
+  application/pdf)
+    # pdfmeta gets the producer, page count and dates as well as the text.
+    "$HERE/pdfmeta" "$F" "$MEDIA" > "$TEXTOUT" ;;
+
+  image/*)
+    # EXIF first — a photo with no OCR-able text still knows its camera, date
+    # and often where it was taken, which is the more useful half.
+    "$HERE/exif" "$F" "$MEDIA" > "$TEXTOUT"
+    command -v tesseract >/dev/null 2>&1 && tesseract "$F" - 2>/dev/null | emit >> "$TEXTOUT"
+    ;;
+
+  application/vnd.openxmlformats-officedocument.wordprocessingml.document)
+    # .docx is a zip of XML; strip tags rather than requiring a library.
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -p "$F" word/document.xml 2>/dev/null \
+        | sed -e 's/<[^>]*>/ /g' -e 's/  */ /g' | emit > "$TEXTOUT"
+    fi ;;
+
+  *)
+    # Last resort: if it looks like text, treat it as text.
+    if file "$F" 2>/dev/null | grep -qi 'text'; then emit < "$F" > "$TEXTOUT"; fi ;;
+esac
+finish

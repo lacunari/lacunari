@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# executors/claude-code — run a queued task through Claude Code, headless.
+#
+#   export LAC_EXECUTOR="$PWD/executors/claude-code"
+#   export LAC_DRAIN_LANE=auto
+#   tasks/lac-drain.sh
+#
+# Reads the task detail from stdin, runs it as a one-shot prompt, prints the
+# result to stdout. Exit 0 = done, 2 = refused (blocked, not retried), other =
+# error (blocked with the message).
+#
+# If the task's lane matches a role in roles/, that role's definition is used as
+# the system prompt — so `ctask add backend "..."` gets the backend-engineer
+# brief without anyone wiring it up.
+#
+# Config:
+#   LAC_CLAUDE_BIN     claude binary            (default: claude)
+#   LAC_CLAUDE_MODEL   model to run             (default: whatever claude uses)
+#   LAC_CLAUDE_ARGS    extra args, word-split   (default: none)
+#   LAC_WORKDIR        cd here before running   (default: current directory)
+set -u
+
+TASK_ID=""; LANE=""; TITLE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --task-id) TASK_ID="${2:-}"; shift 2;;
+    --lane)    LANE="${2:-}";    shift 2;;
+    --title)   TITLE="${2:-}";   shift 2;;
+    *) shift;;
+  esac
+done
+
+CLAUDE_BIN="${LAC_CLAUDE_BIN:-claude}"
+command -v "$CLAUDE_BIN" >/dev/null 2>&1 || {
+  echo "claude CLI not found (set LAC_CLAUDE_BIN)"; exit 2; }
+
+DETAIL="$(cat)"
+# Not a one-liner with && || : when LAC_WORKDIR is unset the test
+# fails and the || branch would refuse every task.
+if [ -n "${LAC_WORKDIR:-}" ]; then
+  cd "$LAC_WORKDIR" || { echo "LAC_WORKDIR does not exist: $LAC_WORKDIR"; exit 2; }
+fi
+
+# Role brief for this lane, if one exists.
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+ROLE_DIR="${CROLE_DIR:-$REPO/roles}"
+SYSTEM=""
+if [ -n "$LANE" ] && [ -f "$ROLE_DIR/$LANE.md" ]; then
+  SYSTEM="$(cat "$ROLE_DIR/$LANE.md")"
+elif [ -n "$LANE" ] && command -v crole >/dev/null 2>&1; then
+  for r in $(crole list 2>/dev/null | awk '{print $1}'); do
+    [ "$(crole get "$r" lane 2>/dev/null)" = "$LANE" ] && { SYSTEM="$(crole show "$r")"; break; }
+  done
+fi
+
+PROMPT="TASK #${TASK_ID}: ${TITLE}
+
+${DETAIL}
+
+When you are finished, state plainly what you did and how you verified it. If you
+cannot complete this task, say why in one paragraph and exit — do not guess."
+
+ARGS=(-p)
+[ -n "${LAC_CLAUDE_MODEL:-}" ] && ARGS+=(--model "$LAC_CLAUDE_MODEL")
+[ -n "$SYSTEM" ]                 && ARGS+=(--append-system-prompt "$SYSTEM")
+# shellcheck disable=SC2206
+[ -n "${LAC_CLAUDE_ARGS:-}" ]  && ARGS+=(${LAC_CLAUDE_ARGS})
+
+# When the worker asked for a cost figure, run in JSON mode so claude reports
+# usage, write the cost line, and print just the result text. Optional: if any
+# of it fails we fall through to a plain run and simply have no cost data.
+if [ -n "${LAC_COST_FILE:-}" ] && command -v python3 >/dev/null 2>&1; then
+  TMP_JSON="$(mktemp)"
+  trap 'rm -f "$TMP_JSON"' EXIT
+  if printf '%s' "$PROMPT" | "$CLAUDE_BIN" "${ARGS[@]}" --output-format json > "$TMP_JSON" 2>/dev/null \
+     && [ -s "$TMP_JSON" ]; then
+    # The JSON is passed as a FILE argument. A heredoc plus a herestring on the
+    # same command both claim stdin, and one of them silently wins.
+    if python3 -c '
+import json, sys
+src, dest, model = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src) as f:
+    d = json.load(f)
+usage = d.get("usage") or {}
+micros = int(round(float(d.get("total_cost_usd") or 0) * 1000000))
+with open(dest, "w") as f:
+    f.write("%d %s %d %d\\n" % (micros, model or d.get("model", ""),
+                                usage.get("input_tokens", 0),
+                                usage.get("output_tokens", 0)))
+sys.stdout.write(d.get("result", ""))
+' "$TMP_JSON" "$LAC_COST_FILE" "${LAC_CLAUDE_MODEL:-}"; then
+      exit 0
+    fi
+  fi
+fi
+
+printf '%s' "$PROMPT" | "$CLAUDE_BIN" "${ARGS[@]}"

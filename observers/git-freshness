@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Has this repository been touched recently? Catches an abandoned component
+# before someone discovers it during an incident.
+#   observers/git-freshness <repo-path> [max-days]
+set -u
+REPO_PATH="${1:-${LAC_COMPONENT:-}}"; MAX="${2:-90}"
+[ -d "${REPO_PATH:-}/.git" ] || { echo "not a git repository: $REPO_PATH"; exit 2; }
+LAST="$(git -C "$REPO_PATH" log -1 --format=%ct 2>/dev/null)" || { echo "cannot read git log"; exit 2; }
+[ -z "$LAST" ] && { echo "no commits yet"; exit 2; }
+DAYS=$(( ( $(date +%s) - LAST ) / 86400 ))
+[ "$DAYS" -le "$MAX" ] && exit 0
+echo "no commit in $DAYS days (limit $MAX) — last was $(git -C "$REPO_PATH" log -1 --format='%h %s' | cut -c1-60)"
+exit 1

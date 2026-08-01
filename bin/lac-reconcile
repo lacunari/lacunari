@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# lac-reconcile — keep reality matching what you declared.
+#
+#   lac reconcile                      run every policy that is due
+#   lac reconcile --all                run them all, ignoring the interval
+#   lac reconcile --policy cert-expiry run one
+#   lac reconcile --dry-run            report drift, change nothing
+#   lac reconcile status               desired vs observed, per policy
+#
+#   lac reconcile add <name> --component <c> --intent "..." --observer <cmd>
+#                              [--lane maintenance] [--priority 4]
+#                              [--every 3600] [--under <task-id>] [--requires caps]
+#   lac reconcile enable|disable <name>
+#   lac reconcile drop <name>
+#
+# ── The observer contract ────────────────────────────────────────────────────
+# An observer is any program. It answers one question about one component:
+#
+#   exit 0  compliant     — nothing to do. Any task this policy raised is CLOSED.
+#   exit 1  drift         — stdout says what is wrong. A task is raised, once.
+#   exit 2  unknown       — could not tell (host down, credential missing).
+#                           Nothing is raised and NOTHING IS WITHDRAWN.
+#
+# That third case is not a nicety. Treating "I could not check" as "it is fine"
+# would silently close every open maintenance task the moment a network blip
+# stopped the observer reaching anything.
+#
+# Run it from cron, or point a worker at the maintenance lane and run this
+# alongside:  */10 * * * * lac reconcile
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+export PATH="$REPO/bin:$REPO/tasks:$REPO/bus:$PATH"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_policies');" 2>/dev/null)" ] || {
+  echo "✗ reconciliation is not installed. Apply it once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/004_reconcile.sql" >&2; exit 3; }
+
+OBSERVER_TIMEOUT="${LAC_OBSERVER_TIMEOUT:-120}"
+
+# ── managing policies ────────────────────────────────────────────────────────
+case "${1:-}" in
+  add)
+    shift
+    NAME="${1:-}"; shift 2>/dev/null || true
+    COMPONENT=""; INTENT=""; OBSERVER=""; LANE="maintenance"; PRIO=4
+    EVERY=3600; UNDER=""; REQUIRES=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --component) COMPONENT="${2:-}"; shift 2 ;;
+        --intent)    INTENT="${2:-}";    shift 2 ;;
+        --observer)  OBSERVER="${2:-}";  shift 2 ;;
+        --lane)      LANE="${2:-}";      shift 2 ;;
+        --priority)  PRIO="${2:-4}";     shift 2 ;;
+        --every)     EVERY="${2:-3600}"; shift 2 ;;
+        --under)     UNDER="${2:-}";     shift 2 ;;
+        --requires)  REQUIRES="${2:-}";  shift 2 ;;
+        *) echo "unknown flag: $1" >&2; exit 1 ;;
+      esac
+    done
+    if [ -z "$NAME" ] || [ -z "$COMPONENT" ] || [ -z "$INTENT" ] || [ -z "$OBSERVER" ]; then
+      echo 'usage: lac reconcile add <name> --component <c> --intent "..." --observer <cmd>' >&2; exit 1; fi
+    lac_is_int "$PRIO"  || { echo "✗ --priority must be a number" >&2; exit 1; }
+    lac_is_int "$EVERY" || { echo "✗ --every must be seconds" >&2; exit 1; }
+    [ -n "$UNDER" ] && { lac_is_int "$UNDER" || { echo "✗ --under must be a task id" >&2; exit 1; }; }
+    lac_need_name || exit 3
+    OUT="$(sq1 "INSERT INTO lac_policies(name, component, intent, observer, lane, priority,
+                                           interval_sec, parent_id, requires, created_by)
+                VALUES (:'n', :'c', :'i', :'o', :'l', :p, :e,
+                        NULLIF(:'u','')::int,
+                        (SELECT COALESCE(array_agg(btrim(t)),'{}')
+                           FROM unnest(string_to_array(:'rq', ',')) AS t WHERE btrim(t) <> ''),
+                        :'by')
+                ON CONFLICT (name) DO UPDATE SET
+                  component=excluded.component, intent=excluded.intent,
+                  observer=excluded.observer, lane=excluded.lane, priority=excluded.priority,
+                  interval_sec=excluded.interval_sec, parent_id=excluded.parent_id,
+                  requires=excluded.requires, enabled=true
+                RETURNING id;" \
+               -v n="$NAME" -v c="$COMPONENT" -v i="$INTENT" -v o="$OBSERVER" -v l="$LANE" \
+               -v p="$PRIO" -v e="$EVERY" -v u="$UNDER" -v rq="$REQUIRES" -v by="$LAC_NAME")" || exit 1
+    echo "✓ policy '$NAME' (#$OUT) — checked every ${EVERY}s, drift lands in lane '$LANE'"
+    echo "  run it now:  lac reconcile --policy $NAME"
+    exit 0 ;;
+
+  enable|disable)
+    VERB="$1"; NAME="${2:-}"
+    [ -z "$NAME" ] && { echo "usage: lac reconcile $VERB <name>" >&2; exit 1; }
+    ON=$([ "$VERB" = enable ] && echo true || echo false)
+    OUT="$(sq1 "UPDATE lac_policies SET enabled = :on WHERE name = :'n' RETURNING name;" -v on="$ON" -v n="$NAME")"
+    [ -n "$OUT" ] && echo "✓ $NAME ${VERB}d" || { echo "✗ no policy '$NAME'" >&2; exit 1; }
+    exit 0 ;;
+
+  drop)
+    NAME="${2:-}"
+    [ -z "$NAME" ] && { echo 'usage: lac reconcile drop <name>' >&2; exit 1; }
+    OUT="$(sq1 "DELETE FROM lac_policies WHERE name = :'n' RETURNING name;" -v n="$NAME")"
+    [ -n "$OUT" ] && echo "✓ dropped $NAME (its observations went with it)" \
+      || { echo "✗ no policy '$NAME'" >&2; exit 1; }
+    exit 0 ;;
+
+  status)
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT * FROM lac_v_policies ORDER BY (last_status='drift') DESC, name"
+      exit 0
+    fi
+    sq "SELECT name, component, COALESCE(last_status,'never run') AS status,
+               COALESCE(drifting_hours::text || 'h', '-') AS drifting,
+               COALESCE(open_task::text,'-') AS task,
+               to_char(last_checked,'MM-DD HH24:MI') AS checked,
+               CASE WHEN enabled THEN '' ELSE 'disabled' END AS note
+          FROM lac_v_policies
+         ORDER BY (last_status='drift') DESC, drifting_hours DESC NULLS LAST, name;"
+    DRIFT="$(sq1 "SELECT count(*) FROM lac_v_policies WHERE last_status='drift';")"
+    [ "${DRIFT:-0}" != "0" ] && printf '\n  %s policy(s) drifting — each has a task raised for it\n\n' "$DRIFT"
+    exit 0 ;;
+esac
+
+# ── the loop ─────────────────────────────────────────────────────────────────
+ALL=0; DRY=0; ONE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --all)     ALL=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    --policy)  ONE="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+lac_need_name || exit 3
+
+DUE="AND (p.last_run_at IS NULL OR p.last_run_at < now() - make_interval(secs => p.interval_sec))"
+[ "$ALL" = 1 ] && DUE=""
+NAMEF="AND (:'one' = '' OR p.name = :'one')"
+
+ROWS="$(sq1 "SELECT p.id || E'\037' || p.name || E'\037' || p.component || E'\037'
+                 || p.observer || E'\037' || p.lane || E'\037' || p.priority || E'\037'
+                 || COALESCE(p.parent_id::text,'') || E'\037'
+                 || array_to_string(p.requires, ',') || E'\037'
+                 || replace(p.intent, E'\n', ' ') || E'\037' || p.cooldown_sec
+               FROM lac_policies p
+              WHERE p.enabled $DUE $NAMEF
+              ORDER BY p.priority, p.id;" -v one="$ONE")" || exit 1
+
+[ -z "$ROWS" ] && { [ -n "$ONE" ] && echo "✗ no enabled policy '$ONE' (or it is not due; use --all)" >&2 && exit 1
+                    echo "nothing due"; exit 0; }
+
+CHECKED=0; RAISED=0; CLOSED=0; UNKNOWN=0
+
+while IFS=$'\037' read -r PID PNAME PCOMP POBS PLANE PPRIO PPARENT PREQ PINTENT PCOOL; do
+  [ -z "${PID:-}" ] && continue
+  CHECKED=$((CHECKED+1))
+
+  RUNNER=(); command -v timeout >/dev/null 2>&1 && RUNNER=(timeout "$OBSERVER_TIMEOUT")
+  set +e
+  OUT="$(LAC_COMPONENT="$PCOMP" LAC_POLICY="$PNAME" \
+         "${RUNNER[@]}" bash -c "$POBS" 2>&1)"
+  RC=$?
+  set -e
+  DETAIL="$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-800)"
+
+  case "$RC" in
+    0)   STATUS=ok ;;
+    1)   STATUS=drift ;;
+    124) STATUS=unknown; DETAIL="observer timed out after ${OBSERVER_TIMEOUT}s" ;;
+    *)   STATUS=unknown ;;
+  esac
+
+  if [ "$DRY" = 1 ]; then
+    printf '  %-24s %-8s %s\n' "$PNAME" "$STATUS" "${DETAIL:0:60}"
+    continue
+  fi
+
+  sq1 "INSERT INTO lac_observations(policy_id, observer, status, detail)
+       VALUES (:p, :'w', :'s', NULLIF(:'d',''));" \
+      -v p="$PID" -v w="$LAC_NAME" -v s="$STATUS" -v d="$DETAIL" >/dev/null
+
+  sq1 "UPDATE lac_policies SET last_run_at = now(),
+             last_ok_at    = CASE WHEN :'s' = 'ok'    THEN now() ELSE last_ok_at    END,
+             last_drift_at = CASE WHEN :'s' = 'drift' THEN now() ELSE last_drift_at END
+       WHERE id = :p;" -v p="$PID" -v s="$STATUS" >/dev/null
+
+  case "$STATUS" in
+    drift)
+      # ON CONFLICT DO NOTHING against the partial unique index: if this policy
+      # already has a live task, we do not raise a second one. That single line
+      # is the whole difference from cron.
+      NEW="$(sq1 "INSERT INTO lac_tasks(title, detail, lane_tag, priority, raised_by,
+                                          policy_id, component, parent_id, requires)
+                  SELECT :'t', :'d', :'l', :p, :'by', :pid, :'c',
+                         NULLIF(:'parent','')::int,
+                         (SELECT COALESCE(array_agg(btrim(x)),'{}')
+                            FROM unnest(string_to_array(:'rq', ',')) AS x WHERE btrim(x) <> '')
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM lac_tasks
+                      WHERE policy_id = :pid AND state IN ('open','claimed','blocked'))
+                     AND NOT EXISTS (
+                     SELECT 1 FROM lac_tasks
+                      WHERE policy_id = :pid AND state = 'done'
+                        AND done_at > now() - make_interval(secs => :cool))
+                  RETURNING id;" \
+                 -v t="$PCOMP: $PINTENT" \
+                 -v d="$PINTENT
+
+Observed: $DETAIL
+
+This task was raised by policy '$PNAME' because the component drifted from the
+declared state. It closes by itself when the observer reports compliance again —
+so fix the underlying thing rather than marking this done." \
+                 -v l="$PLANE" -v p="$PPRIO" -v by="$LAC_NAME" -v pid="$PID" \
+                 -v c="$PCOMP" -v parent="$PPARENT" -v rq="$PREQ" -v cool="$PCOOL" 2>/dev/null)"
+      if [ -n "$NEW" ]; then
+        RAISED=$((RAISED+1))
+        printf '  %s✗%s %-24s drift → raised #%s\n' $'\033[31m' $'\033[0m' "$PNAME" "$NEW"
+      else
+        # Two very different reasons nothing was raised, and saying "already
+        # raised" for both sends someone hunting for a task that isn't there.
+        LIVE="$(sq1 "SELECT id FROM lac_tasks
+                      WHERE policy_id = :pid AND state IN ('open','claimed','blocked') LIMIT 1;" -v pid="$PID")"
+        if [ -n "$LIVE" ]; then
+          printf '  %s✗%s %-24s drift (already raised as #%s)\n' $'\033[33m' $'\033[0m' "$PNAME" "$LIVE"
+        else
+          LEFT="$(sq1 "SELECT ceil(extract(epoch from (
+                          max(done_at) + make_interval(secs => :cool) - now())))::int
+                        FROM lac_tasks WHERE policy_id = :pid AND state='done';" \
+                      -v pid="$PID" -v cool="$PCOOL")"
+          printf '  %s✗%s %-24s drift, but in cooldown for another %ss (it just closed)\n' \
+            $'\033[33m' $'\033[0m' "$PNAME" "${LEFT:-?}"
+        fi
+      fi
+      ;;
+    ok)
+      # The gap closed. Withdraw the task this policy raised — nobody has to
+      # remember to tidy up, and a resolved condition leaves no residue.
+      GONE="$(sq1 "UPDATE lac_tasks
+                      SET state='done', done_at=now(), updated_at=now(),
+                          result = COALESCE(result, '') ||
+                                   'withdrawn by reconciliation: the observer reports compliance'
+                    WHERE policy_id = :pid AND state IN ('open','claimed','blocked')
+                RETURNING id;" -v pid="$PID")"
+      if [ -n "$GONE" ]; then
+        CLOSED=$((CLOSED+1))
+        printf '  %s✓%s %-24s resolved → withdrew #%s\n' $'\033[32m' $'\033[0m' "$PNAME" "$GONE"
+      fi
+      ;;
+    unknown)
+      UNKNOWN=$((UNKNOWN+1))
+      printf '  %s?%s %-24s could not check — leaving everything as it was\n' $'\033[33m' $'\033[0m' "$PNAME"
+      ;;
+  esac
+done <<< "$ROWS"
+
+[ "$DRY" = 1 ] && exit 0
+printf '\n  checked %s · raised %s · withdrew %s · unknown %s\n\n' "$CHECKED" "$RAISED" "$CLOSED" "$UNKNOWN"

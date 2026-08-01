@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# cbuild — turn a goal into a queue of role-matched tasks.
+#
+#     decompose (recipe) → match each step to a role (crole) → file durable
+#     tasks (ctask) → register the intended worker identities (cagent)
+#
+# ── WHAT THIS DOES AND DOES NOT DO ───────────────────────────────────────────
+# cbuild does not start agents. It is a planner and a work-filer, not a process
+# supervisor. After `cbuild run` you have a decomposed, prioritised, role-tagged
+# backlog whose steps are CHAINED — each waits on the one before it, so a
+# reviewer cannot start before there is anything to review.
+#
+# Nothing executes until something works the lanes:
+#   • `lac work --lanes backend,review` — a worker on any machine picks up
+#     whatever it is permitted and able to do, and respects the chain
+#   • a person running `ctask claim <id>`
+#
+# If nothing is working those lanes and nobody claims, tasks sit there — which
+# is what the keeper's escalation is for.
+#
+#   cbuild <goal> [opts]            PLAN (dry-run): decompose + print. DEFAULT.
+#   cbuild plan  <goal> [opts]      same, explicit verb.
+#   cbuild run   <goal> [opts]      file the tasks + register the worker identities.
+#   cbuild recipes                  list the built-in decomposition recipes.
+#   cbuild roles                    the role registry (passthrough to `crole list`).
+#
+# Options:
+#   --recipe <name>     decomposition recipe (default: feature). See `cbuild recipes`.
+#   --step 'role|title|detail|route'   explicit step (repeatable). Steps REPLACE the recipe.
+#   --owner <user>      human owner for the registered worker identities (default: $LAC_OWNER).
+#   --prio <n>          base task priority (default 5; later steps get +1 each).
+#   --drain             (run only) kick one drain pass so a queued auto step runs now.
+#   --yes               (run only) skip the confirmation prompt.
+#
+# route values:  auto (→ drainer)  |  role (→ the role's own lane, the default)
+# Identify yourself with LAC_NAME.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+export PATH="$REPO/bus:$REPO/tasks:$REPO/identity:$REPO/bin:$REPO/rules:$PATH"
+
+for dep in crole ctask cagent; do
+  command -v "$dep" >/dev/null 2>&1 || { echo "✗ missing dependency: $dep (run ./install.sh)" >&2; exit 1; }
+done
+DRAIN_SH="${LAC_DRAIN:-$REPO/tasks/lac-drain.sh}"
+AUTO_LANE="${LAC_DRAIN_LANE:-auto}"
+
+RECIPE="feature"
+OWNER="${LAC_OWNER:-${LAC_NAME:-$(whoami)}}"
+BASE_PRIO=5
+DO_DRAIN=0
+ASSUME_YES=0
+declare -a USER_STEPS=()
+
+CMD="plan"
+case "${1:-}" in
+  plan|run)     CMD="$1"; shift ;;
+  recipes)      shift; CMD="recipes" ;;
+  roles)        shift; exec crole list ;;
+  ""|-h|--help) sed -n '2,38p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+GOAL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --recipe) RECIPE="${2:-}"; shift 2 ;;
+    --step)   USER_STEPS+=("${2:-}"); shift 2 ;;
+    --owner)  OWNER="${2:-}"; shift 2 ;;
+    --prio)   BASE_PRIO="${2:-5}"; shift 2 ;;
+    --drain)  DO_DRAIN=1; shift ;;
+    --yes|-y) ASSUME_YES=1; shift ;;
+    -*)       echo "unknown option: $1" >&2; exit 2 ;;
+    *)        if [ -z "$GOAL" ]; then GOAL="$1"; else GOAL="$GOAL $1"; fi; shift ;;
+  esac
+done
+
+# ── recipes: how engineering work gets done, not what you are building ───────
+# Each step: role|title|detail|route   ('G' is the goal, substituted).
+recipe_steps() {
+  local r="$1" G="$2"
+  STEPS=()
+  case "$r" in
+    feature)
+      STEPS+=("researcher|Scope: $G|In 5-7 concise bullets, specify what \"$G\" requires: the interface (inputs/outputs or endpoints), the success criteria, and the edge cases QA must cover. Output only the spec.|auto")
+      STEPS+=("backend-engineer|Implement: $G|Build \"$G\" server-side to the scoped spec. Wire it in and keep it reliable. DoD: verified live + recorded on the task + git commit.|role")
+      STEPS+=("code-reviewer|Review: $G|Review the implementation of \"$G\" for correctness, security, concurrency, edge cases and simplicity. Deliver a verdict; do not edit the code.|role")
+      STEPS+=("qa-verifier|Verify: $G|Prove \"$G\" works (and fails) end-to-end against the real build, with reproducible evidence (commands + observed output). File any defects.|role")
+      STEPS+=("technical-writer|Document: $G|Document \"$G\" — what it is and how to use/operate it — verified against the live system.|role")
+      ;;
+    fix)
+      STEPS+=("qa-verifier|Reproduce: $G|Produce a minimal, reliable reproduction of \"$G\": exact steps, expected vs actual, and the smallest failing case. Output the repro only.|auto")
+      STEPS+=("backend-engineer|Fix: $G|Fix the root cause of \"$G\" (not the symptom). DoD: repro now passes, verified live + git commit.|role")
+      STEPS+=("code-reviewer|Review fix: $G|Review the fix for \"$G\" — correctness, regressions, and whether the true root cause was addressed. Verdict only.|role")
+      STEPS+=("qa-verifier|Verify fix: $G|Re-run the reproduction for \"$G\" and adjacent paths; confirm the fix holds with reproducible evidence.|role")
+      ;;
+    research)
+      STEPS+=("researcher|Quick scan: $G|Give a fast first-pass survey of \"$G\": the landscape, the obvious options, and the open questions worth a deeper look. Bullets only.|auto")
+      STEPS+=("researcher|Deep research: $G|Turn \"$G\" into a cited, source-verified, decision-grade answer with a clear recommendation and the tradeoffs.|role")
+      STEPS+=("technical-writer|Write up: $G|Turn the research on \"$G\" into a clear, skimmable brief for the team, verified against the sources.|role")
+      ;;
+    *)
+      echo "✗ unknown recipe: $r  (try: cbuild recipes)" >&2
+      return 1
+      ;;
+  esac
+}
+
+list_recipes() {
+  cat <<EOF
+
+  cbuild — built-in decomposition recipes
+
+  feature   (default)  scope → implement → review → verify → document
+  fix                  reproduce → fix → review → verify
+  research             quick scan → deep research → write-up
+
+  The first step of each recipe is routed to the '$AUTO_LANE' lane, so every build
+  produces at least one task the drainer can run unattended. The rest are queued
+  for whoever works those lanes.
+
+  Compose your own with repeated --step 'role|title|detail|route'.
+
+EOF
+}
+
+resolve_lane() {  # $1=role $2=route
+  if [ "$2" = "auto" ]; then echo "$AUTO_LANE"; else crole get "$1" lane; fi
+}
+# POSIX character classes only — BSD sed (macOS) does not understand \+ and would
+# silently leave spaces in the name, producing unusable agent identities.
+slugify() {
+  echo "$1" | tr '[:upper:]' '[:lower:]' \
+    | sed -e 's/[^a-z0-9][^a-z0-9]*/-/g' -e 's/^-*//' -e 's/-*$//' \
+    | cut -c1-24 | sed -e 's/-*$//'
+}
+
+build_plan() {
+  P_ROLE=(); P_TITLE=(); P_DETAIL=(); P_MODEL=(); P_LANE=(); P_ROUTE=(); P_PRIO=()
+  local -a src
+  if [ "${#USER_STEPS[@]}" -gt 0 ]; then src=("${USER_STEPS[@]}"); else
+    recipe_steps "$RECIPE" "$GOAL" || return 1; src=("${STEPS[@]}"); fi
+  local i=0 line role title detail route model lane
+  for line in "${src[@]}"; do
+    IFS='|' read -r role title detail route <<<"$line"
+    role="$(echo "$role" | xargs)"
+    [ -z "$title" ]  && title="Work: $GOAL"
+    [ -z "$detail" ] && detail="$title — for goal \"$GOAL\"."
+    [ -z "$route" ]  && route="role"
+    model="$(crole get "$role" model 2>/dev/null)"
+    [ -z "$model" ] && { echo "✗ step $((i+1)): unknown role '$role' (try: crole list)" >&2; return 1; }
+    lane="$(resolve_lane "$role" "$route")"
+    P_ROLE+=("$role"); P_TITLE+=("$title"); P_DETAIL+=("$detail")
+    P_MODEL+=("$model"); P_LANE+=("$lane"); P_ROUTE+=("$route"); P_PRIO+=("$((BASE_PRIO + i))")
+    i=$((i+1))
+  done
+  return 0
+}
+
+render_plan() {
+  local auto=0 queued=0 n="${#P_ROLE[@]}" i
+  printf "\n  cbuild — plan   (recipe: %s)\n" "${USER_STEPS:+custom}${USER_STEPS:-$RECIPE}"
+  printf "  goal:  %s\n  owner: %s\n" "$GOAL" "$OWNER"
+  printf "  %s\n" "------------------------------------------------------------------------------------------------"
+  printf "  %-2s  %-17s %-9s %-11s %-16s %s\n" "#" "ROLE" "MODEL" "LANE" "RUNS VIA" "TASK"
+  printf "  %s\n" "------------------------------------------------------------------------------------------------"
+  for i in "${!P_ROLE[@]}"; do
+    local via
+    if [ "${P_ROUTE[$i]}" = "auto" ]; then via="drainer"; auto=$((auto+1)); else via="claimed by hand"; queued=$((queued+1)); fi
+    printf "  %-2s  %-17s %-9s %-11s %-16s %s\n" \
+      "$((i+1))" "${P_ROLE[$i]}" "${P_MODEL[$i]}" "${P_LANE[$i]}" "$via" "${P_TITLE[$i]}"
+  done
+  printf "  %s\n" "------------------------------------------------------------------------------------------------"
+  printf "  %s tasks, chained in sequence · %s run unattended · %s wait to be claimed\n" "$n" "$auto" "$queued"
+}
+
+case "$CMD" in
+  recipes) list_recipes; exit 0 ;;
+esac
+
+[ -z "$GOAL" ] && { echo 'usage: cbuild <goal> [--recipe R | --step ...] ; cbuild run <goal> --yes' >&2; exit 1; }
+GOAL="${GOAL//|/ }"   # '|' is the step delimiter
+
+build_plan || exit 1
+render_plan
+
+if [ "$CMD" = "plan" ]; then
+  printf "  dry-run — nothing filed. To queue it:  cbuild run \"%s\"%s\n\n" \
+    "$GOAL" "$([ "$RECIPE" != feature ] && echo " --recipe $RECIPE")"
+  exit 0
+fi
+
+if [ "$ASSUME_YES" -ne 1 ]; then
+  if [ -t 0 ]; then
+    printf "\n  Queue these %s tasks? [y/N] " "${#P_ROLE[@]}"; read -r ans
+    case "$ans" in y|Y|yes|YES) : ;; *) echo "  aborted."; exit 0 ;; esac
+  else
+    echo "  (non-interactive — pass --yes to queue)"; exit 0
+  fi
+fi
+
+echo; echo "  queueing…"
+declare -a MADE_IDS=() AUTO_IDS=() CLAIM_IDS=() CLAIM_ROLES=() CLAIM_LANES=()
+PREV_ID=""
+HAS_DEPS="$( { command -v psql >/dev/null 2>&1 && ctask ready >/dev/null 2>&1; } && echo 1 || echo 0)"
+for i in "${!P_ROLE[@]}"; do
+  role="${P_ROLE[$i]}"; title="${P_TITLE[$i]}"; lane="${P_LANE[$i]}"
+  model="${P_MODEL[$i]}"; prio="${P_PRIO[$i]}"; detail="${P_DETAIL[$i]}"
+  full_detail="${detail}
+
+— via cbuild · role=${role} · model=${model} · goal=\"${GOAL}\""
+  out="$(ctask add "$lane" "$title" "$full_detail" "$prio")"
+  id="$(printf '%s' "$out" | grep -oE '#[0-9]+' | head -1 | tr -d '#')"
+  if [ -z "$id" ]; then echo "  ✗ failed to file: $title ($out)"; continue; fi
+  MADE_IDS+=("$id")
+  # Chain each step to the one before it. A recipe is a sequence — without this
+  # the reviewer can claim its task before the implementer has written anything,
+  # which makes the whole plan decorative.
+  if [ -n "$PREV_ID" ] && [ "$HAS_DEPS" = 1 ]; then
+    ctask dep "$id" needs "$PREV_ID" >/dev/null 2>&1 || true
+  fi
+  PREV_ID="$id"
+  if [ "${P_ROUTE[$i]}" = "auto" ]; then
+    AUTO_IDS+=("$id")
+    echo "  ✓ #$id  [$role]  → lane $lane  · the drainer will run this"
+  else
+    wname="bld-$(slugify "$GOAL")-$role"
+    cagent register "$wname" --owner "$OWNER" --role "$role" --model "$model" --perms "$lane" --status active >/dev/null 2>&1 \
+      && echo "  ✓ #$id  [$role]  → lane $lane  · identity '$wname' registered — WAITING TO BE CLAIMED" \
+      || echo "  ✓ #$id  [$role]  → lane $lane  · WAITING TO BE CLAIMED (identity registration skipped)"
+    CLAIM_IDS+=("$id"); CLAIM_ROLES+=("$role"); CLAIM_LANES+=("$lane")
+  fi
+done
+
+if [ "${#CLAIM_IDS[@]}" -gt 0 ]; then
+  cat <<EOF
+
+  ${#CLAIM_IDS[@]} task(s) are queued and NOT running. Nothing will happen to them until
+  someone claims them. To work one yourself:
+
+    ctask show ${CLAIM_IDS[0]}
+    ctask claim ${CLAIM_IDS[0]}          # then do the work, ctask beat while you go
+    ctask done ${CLAIM_IDS[0]} "what you did"
+
+  To start an agent on one instead, adopt the registered identity and give it the
+  role brief:
+
+    export LAC_NAME="bld-$(slugify "$GOAL")-${CLAIM_ROLES[0]}"
+    cperm "\$LAC_NAME" ${CLAIM_LANES[0]} || exit 1
+    crole show ${CLAIM_ROLES[0]}          # the system prompt for this specialist
+
+  Or start a worker on those lanes and let it run the whole chain unattended:
+
+    LAC_EXECUTOR=$REPO/executors/claude-code \\
+      lac work --lanes $(printf '%s' "${CLAIM_LANES[*]}" | tr ' ' ',') --concurrency 2
+EOF
+fi
+
+if [ "$DO_DRAIN" -eq 1 ]; then
+  if [ "${#AUTO_IDS[@]}" -eq 0 ]; then
+    echo; echo "  --drain: no auto-lane task in this build; nothing to drain."
+  elif [ ! -f "$DRAIN_SH" ]; then
+    echo; echo "  --drain: drainer not found at $DRAIN_SH"
+  else
+    echo; echo "  --drain: running one drain pass…"
+    bash "$DRAIN_SH"
+    echo "  result:"
+    for id in "${AUTO_IDS[@]}"; do printf "    "; ctask list | grep -E "^\s*$id\b" || echo "#$id (no longer open — likely done)"; done
+  fi
+fi
+
+echo
+echo "  queued ${#MADE_IDS[@]} task(s): ${MADE_IDS[*]}"
+echo "  see them:  ctask list"
+echo

@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# cboard — the fleet on one screen.
+#
+#   cboard              live, redrawing when something changes
+#   cboard --once       print once and exit (for a status hook or a cron mail)
+#   cboard --json       the same data as JSON, for anything else
+#   cboard --lane X     only one lane
+#
+# Live mode blocks on Postgres LISTEN rather than polling, so an idle fleet costs
+# nothing and a change shows up immediately. Ctrl-C to stop.
+#
+# This is deliberately the whole UI. If you want a web board, build it against
+# the views in schema/views.sql — see docs/INTEGRATING.md — rather than parsing
+# this output.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+ONCE=0; LANE=""; AS_JSON=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --once)  ONCE=1; shift ;;
+    --json)  AS_JSON=1; ONCE=1; shift ;;
+    --lane)  LANE="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+have_views() { [ -n "$(sq1 "SELECT to_regclass('public.lac_v_board');" 2>/dev/null)" ]; }
+if ! have_views; then
+  echo "✗ the reporting views are missing. Apply them once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $(cd "$(dirname "$SELF")/.." && pwd)/schema/views.sql" >&2
+  exit 3
+fi
+
+if [ "$AS_JSON" = 1 ]; then
+  sqj "SELECT
+         (SELECT COALESCE(json_agg(l), '[]') FROM lac_v_lanes l)                    AS lanes,
+         (SELECT COALESCE(json_agg(b), '[]') FROM lac_v_board b
+           WHERE (:'lane' = '' OR b.lane = :'lane'))                                  AS tasks,
+         (SELECT COALESCE(json_agg(p), '[]') FROM lac_v_presence p
+           WHERE p.idle_minutes < 60)                                                 AS presence,
+         (SELECT COALESCE(json_agg(i), '[]') FROM lac_v_inbox i)                    AS inbox" \
+      -v lane="$LANE"
+  exit 0
+fi
+
+# ── colours, disabled when not a terminal or when NO_COLOR is set ────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; X=$'\033[0m'
+else
+  B=""; DIM=""; R=""; G=""; Y=""; X=""
+fi
+
+hr() { printf '%s%s%s\n' "$DIM" "$(printf '─%.0s' $(seq 1 "${COLS:-78}"))" "$X"; }
+
+draw() {
+  COLS="$(tput cols 2>/dev/null || echo 78)"
+  [ "$COLS" -gt 110 ] && COLS=110
+
+  local lanes inbox
+  lanes="$(sq1 "SELECT string_agg(
+                  lane || ':' || open || '/' || claimed || '/' || blocked, '  ' ORDER BY lane)
+                FROM lac_v_lanes WHERE open+claimed+blocked > 0;")"
+  inbox="$(sq1 "SELECT count(*) FROM lac_v_inbox;")"
+
+  [ "$ONCE" = 0 ] && printf '\033[H\033[2J'    # home + clear, only in live mode
+
+  printf '%sLACUNARI%s  %s%s%s\n' "$B" "$X" "$DIM" "$(date '+%Y-%m-%d %H:%M:%S')" "$X"
+  printf '%slanes (open/claimed/blocked):%s %s\n' "$DIM" "$X" "${lanes:-none}"
+  hr
+
+  printf '%sWORK%s\n' "$B" "$X"
+  # Booleans are cast to int: concatenating a boolean yields 'true'/'false',
+  # not the 't'/'f' that psql's table output shows, which is an easy way to
+  # write a comparison that silently never matches.
+  sq1 "SELECT id || E'\037' || state || E'\037' || lane || E'\037' || priority
+            || E'\037' || COALESCE(owner,'') || E'\037' || left(title, 46)
+            || E'\037' || COALESCE(silent_minutes, -1) || E'\037' || is_stale::int
+            || E'\037' || needs_human::int
+         FROM lac_v_board
+        WHERE state <> 'done' AND (:'lane' = '' OR lane = :'lane')
+        ORDER BY needs_human DESC, (state='blocked') DESC, priority, created_at
+        LIMIT 18;" -v lane="$LANE" |
+  while IFS=$'\037' read -r id state _lane prio owner title silent stale needs; do
+    [ -z "${id:-}" ] && continue
+    # No `local` here: this loop body is not a function, and bash errors on it.
+    mark=""; colour=""
+    case "$state" in
+      blocked) mark="■"; colour="$R" ;;
+      claimed) mark="▶"; colour="$G" ;;
+      *)       mark="○"; colour="" ;;
+    esac
+    [ "$needs" = "1" ] && colour="$R"
+    [ "$stale" = "1" ] && { colour="$Y"; state="stale"; }
+    printf '  %s%s %-4s %-8s p%-2s %-14s %-46s%s' \
+      "$colour" "$mark" "#$id" "$state" "$prio" "${owner:- }" "$title" "$X"
+    if [ "$stale" = "1" ]; then printf ' %ssilent %sm%s' "$Y" "$silent" "$X"; fi
+    printf '\n'
+  done
+
+  hr
+  printf '%sWHO%s\n' "$B" "$X"
+  sq1 "SELECT '  ' || rpad(agent, 20) || rpad(COALESCE(role,'-'), 18)
+            || rpad(CASE WHEN idle_minutes < 1 THEN 'now'
+                         ELSE idle_minutes || 'm ago' END, 10)
+            || CASE WHEN tasks_in_flight > 0 THEN tasks_in_flight || ' in flight  ' ELSE '' END
+            || COALESCE(left(current_task, 34), '')
+         FROM lac_v_presence
+        WHERE idle_minutes < 120 AND agent IS NOT NULL
+        ORDER BY idle_minutes LIMIT 8;" || true
+
+  if [ "${inbox:-0}" != "0" ]; then
+    hr
+    printf '%s%sWAITING ON A HUMAN (%s)%s\n' "$B" "$R" "$inbox" "$X"
+    sq1 "SELECT '  ' || rpad(kind, 14) || rpad('#' || id, 6)
+              || rpad(waiting_minutes || 'm', 7) || left(question, 44)
+           FROM lac_v_inbox ORDER BY priority, created_at LIMIT 6;" || true
+  fi
+
+  if [ "$ONCE" = 0 ]; then
+    hr
+    printf '%swaiting for changes — Ctrl-C to stop%s\n' "$DIM" "$X"
+  fi
+}
+
+if [ "$ONCE" = 1 ]; then
+  draw
+  exit 0
+fi
+
+trap 'printf "\033[?25h\n"; exit 0' INT TERM
+printf '\033[?25l'   # hide the cursor while redrawing
+draw
+
+# Block on NOTIFY instead of polling. psql exits when a notification arrives,
+# which is the redraw signal; the timeout keeps the clock moving when idle.
+while true; do
+  PSQL -q -c "LISTEN lac_update;" -c "SELECT pg_sleep(${LAC_BOARD_TIMEOUT:-15});" >/dev/null 2>&1 || true
+  draw
+done

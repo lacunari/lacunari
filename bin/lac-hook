@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# lac-hook — push task events out to systems you already run.
+#
+#   lac hook add slack https://hooks.slack.com/services/... --template slack
+#   lac hook add ci https://ci.internal/lacunari --events task.done,task.blocked \
+#                                               --secret "$SIGNING_KEY"
+#   lac hook list
+#   lac hook test <name>          send a sample event now
+#   lac hook drain                deliver what is queued (run from cron)
+#   lac hook pending              what is waiting, and why
+#   lac hook retry [name]         re-queue deliveries that gave up
+#   lac hook disable|enable|drop <name>
+#
+# Events: task.created, task.claimed, task.blocked, task.done, task.reassigned.
+# '*' (the default) means all of them.
+#
+# Delivery is an OUTBOX, not an inline call. A task transition writes a row and
+# returns; a separate drain sends it. So a slow endpoint cannot hold up a claim,
+# and an endpoint that is down delays messages rather than losing them.
+#
+#   */2 * * * *  LAC_DSN=... lac hook drain
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_hooks');" 2>/dev/null)" ] || {
+  echo "✗ hooks are not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f schema/006_integrate.sql" >&2; exit 3; }
+
+MAX_ATTEMPTS="${LAC_HOOK_ATTEMPTS:-8}"
+BATCH="${LAC_HOOK_BATCH:-50}"
+
+CMD="${1:-list}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  add)
+    NAME="${1:-}"; URL="${2:-}"; shift 2 2>/dev/null || true
+    EVENTS="*"; LANES=""; SECRET=""; TEMPLATE=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --events)   EVENTS="${2:-*}";   shift 2 ;;
+        --lanes)    LANES="${2:-}";     shift 2 ;;
+        --secret)   SECRET="${2:-}";    shift 2 ;;
+        --template) TEMPLATE="${2:-}";  shift 2 ;;
+        *) echo "unknown flag: $1" >&2; exit 1 ;;
+      esac
+    done
+    if [ -z "$NAME" ] || [ -z "$URL" ]; then
+      echo 'usage: lac hook add <name> <url> [--events a,b] [--lanes a,b] [--secret s] [--template slack]' >&2
+      exit 1; fi
+    case "$URL" in https://*|http://*) : ;; *) echo "✗ url must be http(s)" >&2; exit 1 ;; esac
+    [ -z "$SECRET" ] && case "$URL" in
+      http://*) echo "  ! http without a --secret: events cross the network unsigned and in the clear" >&2 ;;
+    esac
+    sq1 "INSERT INTO lac_hooks(name, url, events, lanes, secret, template)
+         VALUES (:'n', :'u',
+                 (SELECT COALESCE(array_agg(btrim(t)),'{*}') FROM unnest(string_to_array(:'e',',')) t WHERE btrim(t)<>''),
+                 (SELECT COALESCE(array_agg(btrim(t)),'{}')  FROM unnest(string_to_array(:'l',',')) t WHERE btrim(t)<>''),
+                 NULLIF(:'s',''), NULLIF(:'tp',''))
+         ON CONFLICT (name) DO UPDATE SET
+           url=excluded.url, events=excluded.events, lanes=excluded.lanes,
+           secret=COALESCE(excluded.secret, lac_hooks.secret),
+           template=excluded.template, enabled=true
+         RETURNING id;" -v n="$NAME" -v u="$URL" -v e="$EVENTS" -v l="$LANES" \
+                   -v s="$SECRET" -v tp="$TEMPLATE" >/dev/null || exit 1
+    echo "✓ hook '$NAME' → $URL  (events: $EVENTS${LANES:+, lanes: $LANES})"
+    echo "  try it:  lac hook test $NAME"
+    exit 0 ;;
+
+  list)
+    sq "SELECT name, left(url, 44) AS url, array_to_string(events,',') AS events,
+               COALESCE(array_to_string(NULLIF(lanes,'{}'),','),'(all)') AS lanes,
+               CASE WHEN secret IS NULL THEN 'no' ELSE 'yes' END AS signed,
+               COALESCE(template,'-') AS template,
+               CASE WHEN enabled THEN '' ELSE 'disabled' END AS note,
+               (SELECT count(*) FROM lac_hook_deliveries d
+                 WHERE d.hook_id = h.id AND d.delivered_at IS NULL) AS pending
+          FROM lac_hooks h ORDER BY name;"
+    exit 0 ;;
+
+  enable|disable)
+    NAME="${1:-}"; [ -z "$NAME" ] && { echo "usage: lac hook $CMD <name>" >&2; exit 1; }
+    ON=$([ "$CMD" = enable ] && echo true || echo false)
+    OUT="$(sq1 "UPDATE lac_hooks SET enabled=:on WHERE name=:'n' RETURNING name;" -v on="$ON" -v n="$NAME")"
+    [ -n "$OUT" ] && echo "✓ $NAME ${CMD}d" || { echo "✗ no hook '$NAME'" >&2; exit 1; }
+    exit 0 ;;
+
+  drop)
+    NAME="${1:-}"; [ -z "$NAME" ] && { echo 'usage: lac hook drop <name>' >&2; exit 1; }
+    OUT="$(sq1 "DELETE FROM lac_hooks WHERE name=:'n' RETURNING name;" -v n="$NAME")"
+    [ -n "$OUT" ] && echo "✓ dropped $NAME" || { echo "✗ no hook '$NAME'" >&2; exit 1; }
+    exit 0 ;;
+
+  pending)
+    # A row that has given up is parked a century out; showing only MM-DD HH:MI
+    # makes that look like it is about to retry.
+    sq "SELECT d.id, h.name AS hook, d.event, d.attempts,
+               CASE WHEN d.next_try_at > now() + interval '1 year' THEN 'gave up'
+                    ELSE to_char(d.next_try_at,'MM-DD HH24:MI') END AS next_try,
+               COALESCE(d.last_status::text,'-') AS status,
+               left(COALESCE(d.last_error,''), 44) AS last_error
+          FROM lac_hook_deliveries d JOIN lac_hooks h ON h.id = d.hook_id
+         WHERE d.delivered_at IS NULL ORDER BY d.next_try_at LIMIT 40;"
+    exit 0 ;;
+
+  retry)
+    # Put abandoned deliveries back in the queue once the endpoint is fixed.
+    NAME="${1:-}"
+    N="$(sq1 "UPDATE lac_hook_deliveries d
+                 SET next_try_at = now(), attempts = 0, last_error = NULL
+                FROM lac_hooks h
+               WHERE h.id = d.hook_id AND d.delivered_at IS NULL
+                 AND d.next_try_at > now() + interval '1 year'
+                 AND (:'n' = '' OR h.name = :'n')
+           RETURNING d.id;" -v n="$NAME" | grep -c . || true)"
+    echo "✓ re-queued ${N:-0} abandoned delivery(s)"
+    exit 0 ;;
+
+  test)
+    NAME="${1:-}"; [ -z "$NAME" ] && { echo 'usage: lac hook test <name>' >&2; exit 1; }
+    ID="$(sq1 "SELECT id FROM lac_hooks WHERE name=:'n';" -v n="$NAME")"
+    [ -z "$ID" ] && { echo "✗ no hook '$NAME'" >&2; exit 1; }
+    sq1 "INSERT INTO lac_hook_deliveries(hook_id, event, payload)
+         VALUES (:id, 'test', jsonb_build_object(
+           'event','test','at',now(),
+           'task', jsonb_build_object('id',0,'title','a test event from lac hook test',
+                                      'state','open','lane','test','priority',5)));" -v id="$ID" >/dev/null
+    echo "queued a test event — delivering now:"
+    exec "$SELF" drain ;;
+esac
+
+# ── drain ────────────────────────────────────────────────────────────────────
+[ "$CMD" = "drain" ] || { echo "unknown command: $CMD" >&2; sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+command -v curl >/dev/null 2>&1 || { echo "✗ curl is needed to deliver hooks" >&2; exit 3; }
+
+ROWS="$(sq1 "SELECT d.id || E'\037' || h.url || E'\037' || COALESCE(h.secret,'')
+                 || E'\037' || COALESCE(h.template,'') || E'\037' || d.payload::text
+                 || E'\037' || d.attempts || E'\037' || h.name
+               FROM lac_hook_deliveries d
+               JOIN lac_hooks h ON h.id = d.hook_id
+              WHERE d.delivered_at IS NULL AND d.next_try_at <= now() AND h.enabled
+              ORDER BY d.id LIMIT $BATCH;")" || exit 1
+[ -z "$ROWS" ] && { echo "nothing to deliver"; exit 0; }
+
+SENT=0; FAILED=0; GAVEUP=0
+while IFS=$'\037' read -r DID URL SECRET TEMPLATE PAYLOAD ATTEMPTS HNAME; do
+  [ -z "${DID:-}" ] && continue
+
+  BODY="$PAYLOAD"
+  if [ "$TEMPLATE" = "slack" ]; then
+    # Slack wants {"text": ...}; everything else gets the raw event.
+    # No backslash-escaped quotes in here: a \" inside an f-string expression is
+    # a Python syntax error, and the fallback below would silently hide it,
+    # delivering the raw payload to a webhook that cannot render it.
+    BODY="$(printf '%s' "$PAYLOAD" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+t = d.get("task", {})
+icon = {"task.blocked": "\U0001F534", "task.done": "\u2705",
+        "task.created": "\U0001F4E5", "task.claimed": "\u25B6\uFE0F"}.get(d.get("event"), "\u2022")
+parts = [icon, " *", str(d.get("event")), "* #", str(t.get("id")),
+         " [", str(t.get("lane")), "] ", str(t.get("title") or "")]
+if t.get("owner"):
+    parts += [" \u2014 ", str(t["owner"])]
+extra = t.get("blocker") or t.get("result") or ""
+if extra:
+    parts += ["\n> ", str(extra)[:300]]
+if t.get("external_url"):
+    parts += ["\n", str(t["external_url"])]
+print(json.dumps({"text": "".join(parts)}))')" || {
+      echo "  ! slack template failed for delivery $DID — sending the raw event" >&2
+      BODY="$PAYLOAD"; }
+  fi
+
+  HDRS=(-H 'Content-Type: application/json' -H 'User-Agent: lacunari-hook')
+  if [ -n "$SECRET" ]; then
+    # HMAC-SHA256 over the exact bytes sent, so the receiver can verify the
+    # event really came from this fleet and was not replayed or edited.
+    # openssl prints the hex itself. Piping -binary through xxd needed vim-common,
+    # which is not installed on a stock Ubuntu runner — so signing silently
+    # produced an empty signature there while passing on a developer's Mac.
+    SIG="$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" 2>/dev/null | sed 's/^.*= *//')"
+    [ -n "$SIG" ] && HDRS+=(-H "X-Lacunari-Signature: sha256=$SIG")
+  fi
+
+  set +e
+  STATUS="$(printf '%s' "$BODY" | curl -sS -o /dev/null -m 20 -w '%{http_code}' \
+              -X POST "${HDRS[@]}" --data-binary @- "$URL" 2>/tmp/.lac-hook-err)"
+  RC=$?
+  set -e
+  ERR="$(head -c 300 /tmp/.lac-hook-err 2>/dev/null || true)"; rm -f /tmp/.lac-hook-err
+
+  if [ "$RC" = 0 ] && [ "${STATUS:-0}" -ge 200 ] && [ "${STATUS:-0}" -lt 300 ]; then
+    sq1 "UPDATE lac_hook_deliveries SET delivered_at=now(), attempts=attempts+1,
+                last_status=:st, last_error=NULL WHERE id=:id;" -v id="$DID" -v st="${STATUS:-0}" >/dev/null
+    SENT=$((SENT+1))
+    continue
+  fi
+
+  NEXT=$((ATTEMPTS+1))
+  if [ "$NEXT" -ge "$MAX_ATTEMPTS" ]; then
+    # Give up, but keep the row. A delivery that vanished silently is worse than
+    # one you can see and re-queue.
+    sq1 "UPDATE lac_hook_deliveries
+            SET attempts=:a, last_status=:st,
+                last_error='gave up after ' || :a || ' attempts: ' || :'e',
+                next_try_at = now() + interval '100 years'
+          WHERE id=:id;" -v id="$DID" -v a="$NEXT" -v st="${STATUS:-0}" -v e="$ERR" >/dev/null
+    GAVEUP=$((GAVEUP+1))
+    printf '  %s gave up after %s attempts (last status %s)\n' "$HNAME" "$NEXT" "${STATUS:-?}"
+  else
+    # Exponential backoff, capped — 2s, 4s, 8s … up to an hour.
+    sq1 "UPDATE lac_hook_deliveries
+            SET attempts=:a, last_status=:st, last_error=:'e',
+                next_try_at = now() + make_interval(secs => LEAST(3600, power(2, :a)::int))
+          WHERE id=:id;" -v id="$DID" -v a="$NEXT" -v st="${STATUS:-0}" -v e="$ERR" >/dev/null
+    FAILED=$((FAILED+1))
+  fi
+done <<< "$ROWS"
+
+printf 'delivered %s · retrying %s · gave up %s\n' "$SENT" "$FAILED" "$GAVEUP"

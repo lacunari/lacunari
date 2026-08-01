@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# lac-goal — objectives, decomposed one frontier at a time.
+#
+#   lac goal add "Trace the painting" --criteria "provenance 1939-1945"
+#   lac goal plan <id>                expand the frontier ONE level
+#   lac goal plan <id> --rounds 3     …repeatedly, still bounded
+#   lac goal frontier <id>            what may be expanded next
+#   lac goal context <task-id>        the JSON a planner is shown
+#   lac goal tree <id>                the programme so far
+#   lac goal status [id]              progress, spend, findings
+#   lac goal finding <id> "…"         record what was learned
+#   lac goal fork <id> "<title>"     a second attempt: same criteria, no tasks
+#   lac goal compare <id>            competing attempts, side by side
+#   lac goal close <id> | abandon <id>
+#
+# A goal is NOT planned up front. The decomposition at depth 4 depends on what
+# was learned at depth 2, so leaves are expanded when they are reached, with
+# their siblings' findings in hand. Work starts before planning ends, a wrong
+# branch is pruned before its subtree exists, and a runaway costs one expansion.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_goals');" 2>/dev/null)" ] || {
+  echo "✗ goals are not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/012_goals.sql" >&2; exit 3; }
+
+PY="$(command -v python3 || true)"
+
+# ── the context pack ─────────────────────────────────────────────────────────
+# A planner is shown a SLICE, never the database. Everything here is grounded in
+# what the archive actually holds, which is what stops a model inventing sources
+# it would like to exist.
+build_context() {
+  local tid="$1"
+  sq1 "SELECT jsonb_pretty(jsonb_build_object(
+    'goal', (SELECT jsonb_build_object('id', g.id, 'title', g.title,
+                     'statement', COALESCE(g.statement,''), 'criteria', to_jsonb(g.criteria))
+               FROM lac_goals g
+               JOIN lac_tasks t ON t.goal_id = g.id WHERE t.id = :'t'::int),
+    'node', (SELECT jsonb_build_object('id', t.id, 'title', t.title,
+                     'detail', COALESCE(t.detail,''), 'priority', t.priority)
+               FROM lac_tasks t WHERE t.id = :'t'::int),
+    'depth', (SELECT cardinality(tree_path) FROM lac_tasks WHERE id = :'t'::int),
+    'max_depth', (SELECT g.max_depth FROM lac_goals g
+                    JOIN lac_tasks t ON t.goal_id = g.id WHERE t.id = :'t'::int),
+    -- Ancestors give the planner the thread it is on, so a subtask at depth 3
+    -- is not a restatement of the goal.
+    'ancestors', COALESCE((SELECT jsonb_agg(jsonb_build_object('title', a.title) ORDER BY ord)
+                    FROM lac_tasks t
+                    CROSS JOIN LATERAL unnest(t.tree_path) WITH ORDINALITY AS u(aid, ord)
+                    JOIN lac_tasks a ON a.id = u.aid
+                   WHERE t.id = :'t'::int), '[]'::jsonb),
+    'siblings', COALESCE((SELECT jsonb_agg(jsonb_build_object('title', s.title, 'state', s.state))
+                    FROM lac_tasks s
+                   WHERE s.parent_id = (SELECT parent_id FROM lac_tasks WHERE id = :'t'::int)
+                     AND s.id <> :'t'::int), '[]'::jsonb),
+    -- What sibling and earlier branches already established. This is the
+    -- compounding loop: without it the fleet re-asks the same question forever.
+    -- Findings from this goal AND everything it was forked from. A fork that
+    -- could not see what the original established would re-ask every question
+    -- it already answered, which is the entire point of inheriting knowledge.
+    'findings', COALESCE((SELECT jsonb_agg(jsonb_build_object('summary', k.summary,
+                             'confidence', k.confidence, 'inherited', k.inherited) ORDER BY k.at DESC)
+                    FROM lac_v_goal_knowledge k
+                   WHERE k.goal_id = (SELECT goal_id FROM lac_tasks WHERE id = :'t'::int)
+                   LIMIT 20), '[]'::jsonb),
+    'budget', jsonb_build_object(
+        'may_spend', (SELECT lac_goal_may_spend(goal_id) FROM lac_tasks WHERE id = :'t'::int),
+        'spent_micros', COALESCE((SELECT sum(c.cost_micros) FROM lac_costs c
+                          JOIN lac_tasks ct ON ct.id = c.task_id
+                         WHERE ct.goal_id = (SELECT goal_id FROM lac_tasks WHERE id = :'t'::int)), 0),
+        'budget_micros', (SELECT g.budget_micros FROM lac_goals g
+                            JOIN lac_tasks t ON t.goal_id = g.id WHERE t.id = :'t'::int)),
+    'web', jsonb_build_object(
+        'timeline_gaps', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+              'name', name, 'year', missing_year, 'from_yr', from_yr, 'to_yr', to_yr))
+            FROM (SELECT * FROM lac_v_timeline_gaps ORDER BY missing_year LIMIT 8) z), '[]'::jsonb),
+        'single_source', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+              'name', name, 'documents', documents))
+            FROM (SELECT * FROM lac_v_hotspots WHERE sources <= 1 AND documents >= 2
+                   ORDER BY documents DESC LIMIT 6) z), '[]'::jsonb),
+        'hotspots', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+              'name', name, 'kind', kind, 'documents', documents, 'connections', connections))
+            FROM (SELECT * FROM lac_v_hotspots ORDER BY connections DESC, documents DESC LIMIT 12) z), '[]'::jsonb),
+        'unread', COALESCE((SELECT jsonb_agg(jsonb_build_object('title', COALESCE(d.title, left(d.hash,12))))
+            FROM (SELECT d2.* FROM lac_docs d2
+                   WHERE NOT EXISTS (SELECT 1 FROM lac_doc_text x WHERE x.doc_hash = d2.hash)
+                   LIMIT 6) d), '[]'::jsonb),
+        'duplicates', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+              'keep_name', keep_name, 'merge_name', merge_name))
+            FROM (SELECT * FROM lac_v_merge_candidates ORDER BY similarity DESC LIMIT 5) z), '[]'::jsonb),
+        'inventory', (SELECT jsonb_build_object(
+              'documents', (SELECT count(*) FROM lac_docs),
+              'subjects',  (SELECT count(*) FROM lac_subjects WHERE merged_into IS NULL),
+              'edges',     (SELECT count(*) FROM lac_subject_links)))
+    ),
+    -- A code corpus has its own shape of missing, and a research planner shown
+    -- only the research slice will confidently propose corroborating a symbol
+    -- from a second archive. Present only when the corpus actually holds code.
+    'code', CASE WHEN to_regclass('public.lac_v_code_gaps') IS NULL THEN '{}'::jsonb
+      ELSE jsonb_build_object(
+        'stats', (SELECT to_jsonb(z) FROM (SELECT * FROM lac_v_code_gaps) z),
+        'suggestions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+              'kind', kind, 'about', about, 'detail', detail,
+              'title', title, 'priority', priority))
+            FROM (SELECT * FROM lac_v_code_suggestions ORDER BY priority LIMIT 10) z), '[]'::jsonb))
+      END));" -v t="$tid"
+}
+
+CMD="${1:-status}"; shift 2>/dev/null || true
+
+case "$CMD" in
+
+add)
+  TITLE="${1:-}"; shift 2>/dev/null || true
+  [ -z "$TITLE" ] && { echo 'usage: lac goal add "<objective>" [--criteria "..."] [--depth 4] [--budget 5.00]' >&2; exit 1; }
+  lac_need_name || exit 3
+  CRIT=(); DEPTH=4; BUDGET=""; STATEMENT=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --criteria)  CRIT+=("${2:-}"); shift 2 ;;
+      --statement) STATEMENT="${2:-}"; shift 2 ;;
+      --depth)     DEPTH="${2:-4}"; shift 2 ;;
+      --budget)    BUDGET="${2:-}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$DEPTH" in ''|*[!0-9]*) DEPTH=4 ;; esac
+  [ "$DEPTH" -lt 1 ] && DEPTH=1; [ "$DEPTH" -gt 8 ] && DEPTH=8
+  # A goal with no success criteria can never be finished by an agent or checked
+  # by a reviewer, and will be expanded until the budget runs out.
+  [ "${#CRIT[@]}" -eq 0 ] && printf '  \033[33m! no --criteria given: nothing will be able to tell when this is done\033[0m\n' >&2
+  CJ="$( [ "${#CRIT[@]}" -eq 0 ] && echo '{}' || { printf '%s\n' "${CRIT[@]}" | "${PY:-python3}" -c '
+import json,sys
+print("{" + ",".join(json.dumps(l.rstrip("\n")) for l in sys.stdin if l.strip()) + "}")'; } )"
+  BM=""
+  [ -n "$BUDGET" ] && BM="$(echo "$BUDGET" | "${PY:-python3}" -c 'import sys; print(int(float(sys.stdin.read().strip())*1000000))' 2>/dev/null || echo "")"
+
+  GID="$(sq1 "INSERT INTO lac_goals (title, statement, criteria, max_depth, budget_micros, created_by, state)
+              VALUES (:'t', NULLIF(:'s',''), :'c'::text[], :'d'::int,
+                      NULLIF(:'b','')::bigint, :'w', 'open')
+              RETURNING id;" -v t="$TITLE" -v s="$STATEMENT" -v c="$CJ" -v d="$DEPTH" -v b="$BM" -v w="$LAC_NAME")" || exit 1
+
+  # The root task IS the goal. Everything hangs off it, so the existing tree,
+  # budget, rollup and reaper machinery applies with no special cases.
+  RT="$(sq1 "INSERT INTO lac_tasks (title, detail, lane_tag, priority, raised_by, state, goal_id)
+             VALUES (:'t', NULLIF(:'s',''), 'research', 2, :'w', 'open', :'g'::int)
+             RETURNING id;" -v t="$TITLE" -v s="$STATEMENT" -v w="$LAC_NAME" -v g="$GID")" || exit 1
+  sq1 "UPDATE lac_goals SET root_task_id = :'r'::int WHERE id = :'g'::int;" -v r="$RT" -v g="$GID" >/dev/null
+
+  printf '  goal #%s created, root task #%s\n' "$GID" "$RT"
+  echo "  expand it:  lac goal plan $GID"
+  exit 0 ;;
+
+list)
+  sq "SELECT id, left(title,44) AS goal, state, tasks, done, frontier,
+             deepest AS depth, findings, pct_of_known_work AS pct
+        FROM lac_v_goal_status ORDER BY id;"
+  exit 0 ;;
+
+context)
+  T="${1:-}"; [ -z "$T" ] && { echo 'usage: lac goal context <task-id>' >&2; exit 1; }
+  case "$T" in ''|*[!0-9]*) echo "✗ task id must be a number" >&2; exit 1 ;; esac
+  build_context "$T"
+  exit 0 ;;
+
+frontier)
+  G="${1:-}"
+  sq "SELECT task_id, depth, left(title, 60) AS title, priority AS pri, state
+        FROM lac_v_frontier
+       WHERE (:'g' = '' OR goal_id = NULLIF(:'g','')::int)
+       ORDER BY depth, priority, task_id LIMIT 50;" -v g="${G:-}"
+  exit 0 ;;
+
+plan)
+  G="${1:-}"; shift 2>/dev/null || true
+  [ -z "$G" ] && { echo 'usage: lac goal plan <goal-id> [--rounds N] [--max N] [--planner PATH]' >&2; exit 1; }
+  case "$G" in ''|*[!0-9]*) echo "✗ goal id must be a number" >&2; exit 1 ;; esac
+  ROUNDS=1; MAXNODES=6; PLANNER="${LAC_PLANNER:-$REPO/planners/offline}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --rounds)  ROUNDS="${2:-1}"; shift 2 ;;
+      --max)     MAXNODES="${2:-6}"; shift 2 ;;
+      --planner) PLANNER="${2:-}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$ROUNDS" in ''|*[!0-9]*) ROUNDS=1 ;; esac
+  case "$MAXNODES" in ''|*[!0-9]*) MAXNODES=6 ;; esac
+  [ "$ROUNDS" -gt 20 ] && ROUNDS=20
+  [ -x "$PLANNER" ] || { echo "✗ no planner at $PLANNER" >&2; exit 3; }
+  [ -z "$PY" ] && { echo "✗ python3 is required to read planner output" >&2; exit 3; }
+  lac_need_name || exit 3
+
+  sq1 "UPDATE lac_goals SET state = 'planning' WHERE id = :'g'::int AND state = 'open';" -v g="$G" >/dev/null
+
+  TOTAL=0
+  R=0
+  while [ "$R" -lt "$ROUNDS" ]; do
+    R=$((R+1))
+    # Budget is checked BEFORE expanding. A planner that discovers it is over
+    # budget by having already filed 400 tasks has not been stopped.
+    if [ "$(sq1 "SELECT lac_goal_may_spend(:'g'::int);" -v g="$G")" != "t" ]; then
+      printf '  \033[33mstopped: goal #%s is at its budget\033[0m\n' "$G"; break
+    fi
+    NODES="$(sq1 "SELECT task_id FROM lac_v_frontier
+                   WHERE goal_id = :'g'::int
+                   ORDER BY depth, priority, task_id LIMIT :'n'::int;" -v g="$G" -v n="$MAXNODES")"
+    [ -z "${NODES:-}" ] && { [ "$R" = 1 ] && echo "  nothing left to expand — see: lac goal status $G"; break; }
+
+    ROUNDNEW=0
+    while read -r T; do
+      [ -z "${T:-}" ] && continue
+      CTX="$(build_context "$T")"
+      OUT="$(printf '%s' "$CTX" | "$PLANNER" 2>/dev/null)"; RC=$?
+
+      if [ "$RC" = 1 ]; then
+        # The planner says this is real work. Mark it so and never revisit.
+        sq1 "UPDATE lac_tasks SET atomic = true, expanded_at = now() WHERE id = :'t'::int;" -v t="$T" >/dev/null
+        continue
+      fi
+      if [ "$RC" != 0 ] || [ -z "${OUT:-}" ]; then
+        sq1 "INSERT INTO lac_plans (goal_id, task_id, planner, context, accepted, rejected, by_whom, note)
+             VALUES (:'g'::int, :'t'::int, :'p', :'c', 0, 0, :'w', 'planner failed');" \
+            -v g="$G" -v t="$T" -v p="$(basename "$PLANNER")" -v c="$CTX" -v w="$LAC_NAME" >/dev/null
+        printf '  ! planner failed on task #%s\n' "$T"
+        continue
+      fi
+
+      # Normalise to rows the SQL below can insert, dropping anything malformed.
+      ROWS="$(printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+try:
+    o = json.load(sys.stdin)
+except Exception:
+    print("[]"); raise SystemExit(0)
+out = []
+for s in (o.get("subtasks") or [])[:12]:
+    if not isinstance(s, dict): continue
+    t = str(s.get("title") or "").strip()
+    if not t: continue
+    try: pri = int(s.get("priority", 3))
+    except Exception: pri = 3
+    req = s.get("requires") or []
+    if not isinstance(req, list): req = []
+    out.append({"title": t[:180], "detail": str(s.get("detail") or "")[:900],
+                "priority": min(max(pri,1),5), "atomic": bool(s.get("atomic", False)),
+                "requires": [str(r)[:60] for r in req[:8]]})
+print(json.dumps(out))' 2>/dev/null || echo '[]')"
+
+      N="$(printf '%s' "$ROWS" | "$PY" -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo 0)"
+      if [ "${N:-0}" -eq 0 ]; then
+        sq1 "UPDATE lac_tasks SET atomic = true, expanded_at = now() WHERE id = :'t'::int;" -v t="$T" >/dev/null
+        continue
+      fi
+
+      ADDED="$(sq1 "WITH ins AS (
+            INSERT INTO lac_tasks (title, detail, lane_tag, priority, raised_by,
+                                     state, goal_id, parent_id, atomic, requires)
+            SELECT e->>'title',
+                   NULLIF(e->>'detail',''),
+                   'research',
+                   (e->>'priority')::int,
+                   :'w',
+                   'open',
+                   (SELECT goal_id FROM lac_tasks WHERE id = :'t'::int),
+                   :'t'::int,
+                   (e->>'atomic')::boolean,
+                   COALESCE(ARRAY(SELECT jsonb_array_elements_text(e->'requires')), '{}')
+              FROM jsonb_array_elements(:'j'::jsonb) e
+            RETURNING 1)
+          SELECT count(*) FROM ins;" -v t="$T" -v j="$ROWS" -v w="$LAC_NAME")" || ADDED=""
+      # A failed insert must not be recorded as a successful expansion of zero
+      # subtasks: the node would be marked expanded and never revisited, and the
+      # goal would silently stall with a frontier that looks legitimately empty.
+      if [ -z "${ADDED:-}" ] || [ "${ADDED:-0}" -eq 0 ] 2>/dev/null; then
+        sq1 "INSERT INTO lac_plans (goal_id, task_id, planner, context, proposal, accepted, by_whom, note)
+             VALUES (:'g'::int, :'t'::int, :'p', :'c', :'j'::jsonb, 0, :'w', 'insert failed or filed nothing');" \
+            -v g="$G" -v t="$T" -v p="$(basename "$PLANNER")" -v c="$CTX" -v j="$ROWS" -v w="$LAC_NAME" >/dev/null 2>&1 || true
+        printf '  ! #%s produced %s subtask(s) but none were filed\n' "$T" "${N:-?}"
+        continue
+      fi
+
+      sq1 "UPDATE lac_tasks SET expanded_at = now() WHERE id = :'t'::int;" -v t="$T" >/dev/null
+      sq1 "INSERT INTO lac_plans (goal_id, task_id, planner, depth, context, proposal, accepted, by_whom)
+           VALUES (:'g'::int, :'t'::int, :'p',
+                   (SELECT cardinality(tree_path) FROM lac_tasks WHERE id = :'t'::int),
+                   :'c', :'j'::jsonb, :'a'::int, :'w');" \
+          -v g="$G" -v t="$T" -v p="$(basename "$PLANNER")" -v c="$CTX" -v j="$ROWS" -v a="${ADDED:-0}" -v w="$LAC_NAME" >/dev/null
+
+      printf '  #%-5s → %s subtask(s)\n' "$T" "${ADDED:-0}"
+      ROUNDNEW=$((ROUNDNEW + ${ADDED:-0}))
+    done <<< "$NODES"
+
+    TOTAL=$((TOTAL + ROUNDNEW))
+    [ "$ROUNDNEW" -eq 0 ] && break
+  done
+
+  sq1 "UPDATE lac_goals SET state = 'running'
+        WHERE id = :'g'::int AND state = 'planning'
+          AND EXISTS (SELECT 1 FROM lac_tasks WHERE goal_id = :'g'::int AND parent_id IS NOT NULL);" -v g="$G" >/dev/null
+  printf '\n  %s task(s) added across %s round(s)\n' "$TOTAL" "$R"
+  echo "  see it:  lac goal tree $G   ·   work it:  lac work"
+  echo
+  exit 0 ;;
+
+fork)
+  G="${1:-}"; TITLE="${2:-}"; shift 2 2>/dev/null || true
+  [ -z "$G" ] || [ -z "$TITLE" ] && {
+    echo 'usage: lac goal fork <goal-id> "<new title>" [--approach "what is different"]' >&2; exit 1; }
+  case "$G" in ''|*[!0-9]*) echo "✗ goal id must be a number" >&2; exit 1 ;; esac
+  lac_need_name || exit 3
+  NOTE=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --approach|--note) NOTE="${2:-}"; shift 2 ;; *) shift ;; esac
+  done
+
+  NEW="$(sq1 "SELECT lac_goal_fork(:'g'::int, :'t', :'w', NULLIF(:'n',''));" \
+        -v g="$G" -v t="$TITLE" -v w="$LAC_NAME" -v n="$NOTE")" || exit 1
+  [ -z "${NEW:-}" ] && { echo "✗ could not fork goal #$G" >&2; exit 1; }
+
+  K="$(sq1 "SELECT count(*) FROM lac_v_goal_knowledge WHERE goal_id = :'n'::int;" -v n="$NEW")"
+  printf '  goal #%s forked as #%s\n' "$G" "$NEW"
+  # The design decision, said out loud where someone will read it: knowledge
+  # flows down, work does not. Copying the tasks would just be two teams doing
+  # the same work; copying nothing would make the fork re-ask what the parent
+  # already answered.
+  printf '  inherits %s finding(s), no tasks — plan it fresh:\n' "${K:-0}"
+  printf '    lac goal plan %s\n' "$NEW"
+  printf '    lac goal compare %s\n' "$G"
+  exit 0 ;;
+
+compare)
+  G="${1:-}"
+  [ -z "$G" ] && { echo 'usage: lac goal compare <goal-id>' >&2; exit 1; }
+  case "$G" in ''|*[!0-9]*) echo "✗ goal id must be a number" >&2; exit 1 ;; esac
+  if [ "${LAC_JSON:-0}" = 1 ]; then
+    sqj "SELECT * FROM lac_v_goal_attempts
+          WHERE original = (SELECT COALESCE(forked_from, id) FROM lac_goals WHERE id = :'g'::int)
+          ORDER BY id" -v g="$G"
+    exit 0
+  fi
+  echo "── attempts at this objective ──────────────────────────────"
+  sq "SELECT id, left(title, 34) AS attempt,
+             CASE WHEN is_fork THEN left(approach, 22) ELSE '(original)' END AS approach,
+             state, tasks, done, blocked, findings,
+             depth_reached AS depth,
+             '\$' || to_char(spent_micros/1000000.0, 'FM990.0000') AS spent,
+             human_minutes AS mins
+        FROM lac_v_goal_attempts
+       WHERE original = (SELECT COALESCE(forked_from, id) FROM lac_goals WHERE id = :'g'::int)
+       ORDER BY id;" -v g="$G"
+  # No verdict on purpose. "Better" depends on criteria no query can weigh, and
+  # a tool that picks a winner here would be picking one on cost.
+  echo "  These are measurements, not a verdict — the criteria are yours to weigh."
+  echo "  Drop one:  lac goal abandon <id>"
+  echo
+  exit 0 ;;
+
+tree)
+  G="${1:-}"; [ -z "$G" ] && { echo 'usage: lac goal tree <goal-id>' >&2; exit 1; }
+  case "$G" in ''|*[!0-9]*) echo "✗ goal id must be a number" >&2; exit 1 ;; esac
+  sq "SELECT repeat('  ', cardinality(tree_path)) ||
+             CASE state WHEN 'done' THEN '✓ ' WHEN 'claimed' THEN '◐ '
+                        WHEN 'blocked' THEN '✗ ' ELSE '○ ' END ||
+             left(title, 66) AS tree,
+             id,
+             CASE WHEN atomic THEN 'work' WHEN expanded_at IS NULL THEN 'frontier' ELSE '' END AS kind
+        FROM lac_tasks
+       WHERE goal_id = :'g'::int
+       ORDER BY tree_path, priority, id;" -v g="$G"
+  exit 0 ;;
+
+status)
+  G="${1:-}"
+  if [ -z "$G" ]; then
+    sq "SELECT id, left(title,40) AS goal, state, tasks, done, frontier, findings,
+               pct_of_known_work AS pct
+          FROM lac_v_goal_status ORDER BY id;"
+    echo "  NOTE: pct is progress over work that EXISTS, not over the objective."
+    echo "        Nothing here can know the latter."
+    echo
+    exit 0
+  fi
+  case "$G" in ''|*[!0-9]*) echo "✗ goal id must be a number" >&2; exit 1 ;; esac
+  sq "SELECT * FROM lac_v_goal_status WHERE id = :'g'::int;" -v g="$G" -x
+  echo "── criteria ────────────────────────────────────────────────"
+  sq "SELECT unnest(criteria) AS must_be_true FROM lac_goals WHERE id = :'g'::int;" -v g="$G"
+  echo "── findings ────────────────────────────────────────────────"
+  sq "SELECT left(summary, 70) AS finding, confidence, by_whom
+        FROM lac_findings WHERE goal_id = :'g'::int ORDER BY at DESC LIMIT 15;" -v g="$G"
+  echo "── how this roadmap was reached ────────────────────────────"
+  sq "SELECT planner, depth, accepted AS filed, to_char(at,'MM-DD HH24:MI') AS at
+        FROM lac_plans WHERE goal_id = :'g'::int ORDER BY at DESC LIMIT 10;" -v g="$G"
+  sq1 "SELECT lac_goal_settle(:'g'::int);" -v g="$G" | sed 's/^/  /'
+  echo
+  exit 0 ;;
+
+finding)
+  G="${1:-}"; S="${2:-}"
+  [ -z "$G" ] || [ -z "$S" ] && { echo 'usage: lac goal finding <goal-id> "<what was learned>" [--task N] [--doc HASH]' >&2; exit 1; }
+  shift 2 2>/dev/null || true
+  lac_need_name || exit 3
+  TASK=""; DOC=""; CONF="reported"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --task)       TASK="${2:-}"; shift 2 ;;
+      --doc)        DOC="${2:-}";  shift 2 ;;
+      --confidence) CONF="${2:-reported}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  sq1 "INSERT INTO lac_findings (goal_id, task_id, summary, doc_hash, confidence, by_whom)
+       VALUES (:'g'::int, NULLIF(:'t','')::int, :'s', NULLIF(:'d',''), :'c', :'w');" \
+      -v g="$G" -v t="$TASK" -v s="$S" -v d="$DOC" -v c="$CONF" -v w="$LAC_NAME" >/dev/null || exit 1
+  echo "  recorded — the next expansion of goal #$G will be shown this"
+  exit 0 ;;
+
+close|abandon)
+  G="${1:-}"; [ -z "$G" ] && { echo "usage: lac goal $CMD <goal-id>" >&2; exit 1; }
+  ST="done"; [ "$CMD" = abandon ] && ST="abandoned"
+  sq1 "UPDATE lac_goals SET state = :'s', closed_at = now() WHERE id = :'g'::int;" -v s="$ST" -v g="$G" >/dev/null
+  # Abandoning must stop the work, or agents keep draining a tree nobody wants.
+  [ "$CMD" = abandon ] && sq1 "UPDATE lac_tasks SET state = 'done', result = 'goal abandoned'
+                                WHERE goal_id = :'g'::int AND state IN ('open','blocked');" -v g="$G" >/dev/null
+  printf '  goal #%s marked %s\n' "$G" "$ST"
+  exit 0 ;;
+
+*)
+  sed -n '2,18p' "$SELF" | sed 's/^# \{0,1\}//'
+  exit 1 ;;
+esac

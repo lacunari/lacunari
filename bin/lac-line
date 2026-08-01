@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# lac-line — product lines: variants that live for years and never merge back.
+#
+#   lac line new <name> [--from <path>]     start a line from what is indexed
+#   lac line fork <base> <name>             a variant — costs pointers, not bytes
+#   lac line list                           the family
+#   lac line diff <a> <b>                   per path: same, diverged, only-in-one
+#   lac line drift [<child>]                what the parent fixed and the child did not
+#   lac line set <line> <path> <hash>       point a line at a version
+#   lac line freeze <line> | thaw <line>    mark a shipped line that must not drift
+#
+# This is NOT a git branch. A git branch is a short-lived divergence you intend
+# to merge back, and its machinery exists to resolve the conflict when you do.
+# This is the other thing people mean: Windows, Windows Server, Windows
+# Embedded. Variants that share most of their ancestry, diverge on purpose, and
+# are never reconciled.
+#
+# Creating one has never been the hard part. The hard part — the one that
+# quietly rots a product family — is "we fixed that, did we fix it in the other
+# five?". Content addressing makes that a lookup: same path, different hash.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_lines');" 2>/dev/null)" ] || {
+  echo "✗ lines are not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/015_lines.sql" >&2; exit 3; }
+
+CMD="${1:-list}"; shift 2>/dev/null || true
+
+case "$CMD" in
+
+new)
+  NAME="${1:-}"; shift 2>/dev/null || true
+  [ -z "$NAME" ] && { echo 'usage: lac line new <name> [--from <path-prefix>]' >&2; exit 1; }
+  lac_need_name || exit 3
+  FROM=""
+  while [ $# -gt 0 ]; do case "$1" in --from) FROM="${2:-}"; shift 2 ;; *) shift ;; esac; done
+
+  ID="$(sq1 "INSERT INTO lac_lines (name, created_by) VALUES (:'n', :'w') RETURNING id;" \
+        -v n="$NAME" -v w="$LAC_NAME")" || exit 1
+  # Take the CURRENT version of every indexed path — the most recent
+  # contribution wins, because that is what "the line as it stands" means.
+  N="$(sq1 "WITH latest AS (
+              SELECT DISTINCT ON (c.filename) c.filename AS path, c.doc_hash
+                FROM lac_contributions c
+               WHERE (:'p' = '' OR c.filename LIKE :'p' || '%')
+               ORDER BY c.filename, c.contributed_at DESC
+            ), ins AS (
+              INSERT INTO lac_line_docs (line_id, path, doc_hash, by_whom)
+              SELECT :'i'::int, path, doc_hash, :'w' FROM latest
+              ON CONFLICT (line_id, path) DO NOTHING
+              RETURNING 1)
+            SELECT count(*) FROM ins;" -v i="$ID" -v p="$FROM" -v w="$LAC_NAME")" || exit 1
+  printf '  line "%s" created with %s file(s)\n' "$NAME" "${N:-0}"
+  echo "  fork it:  lac line fork $NAME <variant>"
+  exit 0 ;;
+
+fork)
+  BASE="${1:-}"; NAME="${2:-}"
+  [ -z "$BASE" ] || [ -z "$NAME" ] && { echo 'usage: lac line fork <base> <name>' >&2; exit 1; }
+  lac_need_name || exit 3
+  N="$(sq1 "SELECT lac_line_fork(:'b', :'c', :'w');" -v b="$BASE" -v c="$NAME" -v w="$LAC_NAME")" || exit 1
+  printf '  forked "%s" from "%s" — %s file(s), 0 bytes copied\n' "$NAME" "$BASE" "${N:-0}"
+  echo "  the bytes are shared by hash; only divergence will cost anything"
+  exit 0 ;;
+
+list)
+  if [ "${LAC_JSON:-0}" = 1 ]; then sqj "SELECT * FROM lac_v_lines ORDER BY id"; exit 0; fi
+  sq "SELECT name, COALESCE(forked_from,'—') AS forked_from, files,
+             shared_with_parent AS shared, diverged,
+             pg_size_pretty(unique_bytes) AS unique_bytes,
+             CASE WHEN frozen THEN 'frozen' ELSE '' END AS state
+        FROM lac_v_lines ORDER BY id;"
+  exit 0 ;;
+
+diff)
+  A="${1:-}"; B="${2:-}"
+  [ -z "$A" ] || [ -z "$B" ] && { echo 'usage: lac line diff <a> <b>' >&2; exit 1; }
+  sq "SELECT relation, path, COALESCE(hash_a,'—') AS in_a, COALESCE(hash_b,'—') AS in_b
+        FROM lac_v_line_diff
+       WHERE line_a = :'a' AND line_b = :'b' AND relation <> 'same'
+       ORDER BY relation, path LIMIT 200;" -v a="$A" -v b="$B"
+  sq "SELECT count(*) FILTER (WHERE relation='same')      AS identical,
+             count(*) FILTER (WHERE relation='diverged')  AS diverged,
+             count(*) FILTER (WHERE relation='only_in_a') AS only_in_a,
+             count(*) FILTER (WHERE relation='only_in_b') AS only_in_b
+        FROM lac_v_line_diff WHERE line_a = :'a' AND line_b = :'b';" -v a="$A" -v b="$B"
+  echo "  see what moved:  lac doc diff <in_a> <in_b>"
+  echo
+  exit 0 ;;
+
+drift)
+  C="${1:-}"
+  echo "── the parent moved and this line did not ──────────────────"
+  # The question that rots a product family. Reported as fact, never as an
+  # error: a variant deliberately holding an older file is a legitimate design
+  # choice, and a tool that calls that a failure trains people to ignore it.
+  sq "SELECT child_line AS line, path,
+             parent_hash, child_hash,
+             to_char(parent_changed,'MM-DD') AS parent_moved,
+             to_char(child_changed,'MM-DD')  AS child_moved
+        FROM lac_v_line_drift
+       WHERE (:'c' = '' OR child_line = :'c') AND parent_is_newer
+       ORDER BY parent_changed DESC LIMIT 60;" -v c="${C:-}"
+  echo "  these are backport candidates, not errors — a variant may hold an"
+  echo "  older file on purpose. Inspect one:  lac doc diff <child> <parent>"
+  echo
+  exit 0 ;;
+
+set)
+  L="${1:-}"; P="${2:-}"; H="${3:-}"; shift 3 2>/dev/null || true
+  [ -z "$L" ] || [ -z "$P" ] || [ -z "$H" ] && {
+    echo 'usage: lac line set <line> <path> <hash> [--expect <hash>|--force]' >&2; exit 1; }
+  lac_need_name || exit 3
+  EXPECT=""; FORCE=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expect) EXPECT="${2:-}"; shift 2 ;;
+      --force)  FORCE=1; shift ;;
+      *) shift ;;
+    esac
+  done
+  if [ "$(sq1 "SELECT frozen FROM lac_lines WHERE name = :'n';" -v n="$L")" = "t" ]; then
+    echo "✗ \"$L\" is frozen — thaw it first if this is deliberate" >&2; exit 1
+  fi
+
+  # ── the lost update ────────────────────────────────────────────────────────
+  # Two people start from the same version, both edit, both set. Neither
+  # version is destroyed — every version is a permanent document — but the LINE
+  # can only point at one, and last-write-wins silently drops the other from
+  # the product. The data survives; the intent does not.
+  #
+  # So a set that moves the pointer off a version somebody else put there says
+  # so. --expect makes it a compare-and-swap, which is the same discipline as
+  # claiming a task: state what you believed, and be refused if you were wrong.
+  CUR="$(sq1 "SELECT d.doc_hash FROM lac_line_docs d
+                JOIN lac_lines l ON l.id = d.line_id
+               WHERE l.name = :'n' AND d.path = :'p';" -v n="$L" -v p="$P")"
+  if [ -n "$EXPECT" ]; then
+    EXPECT="$(sq1 "SELECT hash FROM lac_docs WHERE hash LIKE :'e' || '%' LIMIT 1;" -v e="$EXPECT")"
+    if [ "${CUR:-}" != "${EXPECT:-}" ]; then
+      printf '✗ %s has moved under you.\n' "$P" >&2
+      sq "SELECT left(d.doc_hash,12) AS now_points_at, d.by_whom AS set_by,
+                 to_char(d.at,'MM-DD HH24:MI') AS at
+            FROM lac_line_docs d JOIN lac_lines l ON l.id = d.line_id
+           WHERE l.name = :'n' AND d.path = :'p';" -v n="$L" -v p="$P" >&2
+      echo "  compare:  lac doc diff ${CUR:0:12} ${H:0:12}" >&2
+      echo "  override: add --force" >&2
+      exit 1
+    fi
+  elif [ -n "${CUR:-}" ] && [ "$CUR" != "$H" ] && [ "$FORCE" != 1 ]; then
+    WHO="$(sq1 "SELECT COALESCE(d.by_whom,'?') FROM lac_line_docs d
+                  JOIN lac_lines l ON l.id = d.line_id
+                 WHERE l.name = :'n' AND d.path = :'p';" -v n="$L" -v p="$P")"
+    if [ "$WHO" != "$LAC_NAME" ]; then
+      printf '  \033[33m! %s currently points at %s, set by %s\033[0m\n' "$P" "${CUR:0:12}" "$WHO" >&2
+      printf '  \033[33m  their change will leave the line. compare first:\033[0m\n' >&2
+      printf '  \033[33m  lac doc diff %s %s\033[0m\n' "${CUR:0:12}" "${H:0:12}" >&2
+    fi
+  fi
+
+  sq1 "INSERT INTO lac_line_docs (line_id, path, doc_hash, by_whom)
+       SELECT id, :'p', :'h', :'w' FROM lac_lines WHERE name = :'n'
+       ON CONFLICT (line_id, path) DO UPDATE
+         SET doc_hash = excluded.doc_hash, at = now(), by_whom = excluded.by_whom;" \
+      -v n="$L" -v p="$P" -v h="$H" -v w="$LAC_NAME" >/dev/null || exit 1
+  printf '  %s: %s → %s\n' "$L" "$P" "${H:0:12}"
+  exit 0 ;;
+
+freeze|thaw)
+  L="${1:-}"; [ -z "$L" ] && { echo "usage: lac line $CMD <line>" >&2; exit 1; }
+  V=true; [ "$CMD" = thaw ] && V=false
+  sq1 "UPDATE lac_lines SET frozen = $V WHERE name = :'n';" -v n="$L" >/dev/null || exit 1
+  printf '  %s is now %s\n' "$L" "$([ "$CMD" = freeze ] && echo frozen || echo thawed)"
+  exit 0 ;;
+
+*)
+  sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//'
+  exit 1 ;;
+esac

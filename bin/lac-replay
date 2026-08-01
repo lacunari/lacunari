@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# lac-replay — reconstruct a task's whole life.
+#
+#   lac replay 42            what happened to task 42, in order
+#   lac replay 42 --json
+#   lac replay --agent bob   everything one agent did (last 24h)
+#
+# Answers "what did that agent actually do, and why is this blocked?" from the
+# record rather than from memory. Uses lac_audit when team mode is on (which
+# gives the true actor for every change) and falls back to the task's own
+# timestamps and the bus when it is not.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+AGENT=""
+ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --agent) AGENT="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) ID="$1"; shift ;;
+  esac
+done
+
+HAS_AUDIT="$(sq1 "SELECT to_regclass('public.lac_audit');" 2>/dev/null || true)"
+
+# ── everything one agent did ────────────────────────────────────────────────
+if [ -n "$AGENT" ]; then
+  if [ -z "$HAS_AUDIT" ]; then
+    echo "✗ per-agent replay needs the audit log, which team mode installs." >&2
+    echo "  See docs/TEAM.md, or replay a single task: lac replay <id>" >&2
+    exit 3
+  fi
+  if [ "${LAC_JSON:-0}" = 1 ]; then
+    sqj "SELECT at, action, table_name, row_id,
+                after->>'state' AS state, after->>'title' AS title
+           FROM lac_audit WHERE actor = :'a' AND at > now() - interval '24 hours'
+          ORDER BY id" -v a="$AGENT"
+    exit 0
+  fi
+  printf '\n  WHAT %s DID (last 24h)\n\n' "$AGENT"
+  sq "SELECT to_char(at,'MM-DD HH24:MI:SS') AS at, action,
+             table_name || ' #' || COALESCE(row_id,'?') AS target,
+             COALESCE(after->>'state','') AS state,
+             left(COALESCE(after->>'title',''), 40) AS title
+        FROM lac_audit WHERE actor = :'a' AND at > now() - interval '24 hours'
+       ORDER BY id;" -v a="$AGENT"
+  exit 0
+fi
+
+lac_is_int "${ID:-}" || { echo 'usage: lac replay <task-id>   |   lac replay --agent <name>' >&2; exit 1; }
+
+EXISTS="$(sq1 "SELECT 1 FROM lac_tasks WHERE id = :id;" -v id="$ID")"
+[ -z "$EXISTS" ] && { echo "✗ no task #$ID" >&2; exit 1; }
+
+if [ "${LAC_JSON:-0}" = 1 ]; then
+  if [ -n "$HAS_AUDIT" ]; then
+    sqj "SELECT at, actor, action, before->>'state' AS from_state,
+                after->>'state' AS to_state, after->>'owner' AS owner,
+                after->>'blocker' AS blocker, after->>'result' AS result
+           FROM lac_audit WHERE table_name='lac_tasks' AND row_id = :'id'
+          ORDER BY id" -v id="$ID"
+  else
+    sqj "SELECT created_at, claimed_at, heartbeat_at, done_at, state, owner,
+                raised_by, blocker, result FROM lac_tasks WHERE id = :id" -v id="$ID"
+  fi
+  exit 0
+fi
+
+printf '\n'
+sq "SELECT id, state, lane_tag AS lane, priority, COALESCE(owner,'-') AS owner,
+           raised_by, title
+      FROM lac_tasks WHERE id = :id;" -v id="$ID"
+
+printf '\n  TIMELINE\n\n'
+if [ -n "$HAS_AUDIT" ]; then
+  # The audit log has the true actor for every transition — including who
+  # released a claim, which the task row itself cannot tell you.
+  sq1 "SELECT '  ' || to_char(at,'MM-DD HH24:MI:SS') || '  ' || rpad(actor, 16)
+            || rpad(COALESCE(before->>'state','—') || ' → ' || COALESCE(after->>'state','?'), 22)
+            || COALESCE(
+                 CASE WHEN after->>'blocker' IS DISTINCT FROM before->>'blocker'
+                        AND after->>'blocker' <> '' THEN 'blocked: ' || left(after->>'blocker', 50)
+                      WHEN after->>'result' IS DISTINCT FROM before->>'result'
+                        AND after->>'result' <> ''  THEN 'result: '  || left(after->>'result', 50)
+                      WHEN after->>'owner' IS DISTINCT FROM before->>'owner'
+                        THEN 'owner: ' || COALESCE(after->>'owner','(released)')
+                 END, '')
+         FROM lac_audit
+        WHERE table_name='lac_tasks' AND row_id = :'id'
+        ORDER BY id;" -v id="$ID"
+else
+  sq1 "SELECT '  ' || to_char(t, 'MM-DD HH24:MI:SS') || '  ' || what
+         FROM (
+           SELECT created_at AS t, 'raised by ' || COALESCE(raised_by,'?') AS what FROM lac_tasks WHERE id = :id
+           UNION ALL SELECT claimed_at,   'claimed by ' || COALESCE(owner,'?')     FROM lac_tasks WHERE id = :id
+           UNION ALL SELECT heartbeat_at, 'last heartbeat'                          FROM lac_tasks WHERE id = :id
+           UNION ALL SELECT done_at,      'finished'                                FROM lac_tasks WHERE id = :id
+         ) s WHERE t IS NOT NULL ORDER BY t;" -v id="$ID"
+  printf '\n  (team mode is off, so this is the task'"'"'s own timestamps.\n'
+  printf '   With it on, every transition carries the actor who made it.)\n'
+fi
+
+# Cost, if any was reported.
+COST="$(sq1 "SELECT count(*) FROM lac_costs WHERE task_id = :id;" -v id="$ID" 2>/dev/null || echo 0)"
+if [ "${COST:-0}" != "0" ]; then
+  printf '\n  COST  (one row per attempt — a task retried on three boxes shows three)\n\n'
+  sq "SELECT to_char(at,'MM-DD HH24:MI') AS at, agent, COALESCE(model,'-') AS model,
+             input_tokens AS in_tok, output_tokens AS out_tok,
+             round(cost_micros/1000000.0, 4) AS cost
+        FROM lac_costs WHERE task_id = :id ORDER BY at;" -v id="$ID"
+fi
+
+# What it waited on, and what waited on it.
+DEPS="$(sq1 "SELECT array_to_string(depends_on, ', ') FROM lac_tasks WHERE id = :id;" -v id="$ID" 2>/dev/null || true)"
+[ -n "$DEPS" ] && printf '\n  waited on: %s\n' "$DEPS"
+BLOCKS="$(sq1 "SELECT string_agg('#' || id::text, ', ') FROM lac_tasks WHERE :id = ANY(depends_on);" -v id="$ID" 2>/dev/null || true)"
+[ -n "$BLOCKS" ] && printf '  unblocked: %s\n' "$BLOCKS"
+
+# Anything said about it on the bus.
+CHAT="$(sq1 "SELECT count(*) FROM lac_messages WHERE msg LIKE '%#' || :'id' || '%';" -v id="$ID")"
+if [ "${CHAT:-0}" != "0" ]; then
+  printf '\n  MENTIONED ON THE BUS\n\n'
+  sq1 "SELECT '  ' || to_char(at,'MM-DD HH24:MI') || '  ' || sender || ': ' || left(replace(msg, E'\n', ' '), 70)
+         FROM lac_messages WHERE msg LIKE '%#' || :'id' || '%' ORDER BY id LIMIT 10;" -v id="$ID"
+fi
+echo

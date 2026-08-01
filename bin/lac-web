@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# lac-web — the relationships, and what they imply is missing.
+#
+#   lac web build                     promote entities, rebuild the edges
+#   lac web entities [--kind person]  who and what is in the archive
+#   lac web profile "<name>"          everything known about one subject
+#   lac web graph "<name>" [depth]    its neighbourhood
+#   lac web path "<a>" "<b>"          how are these two connected?
+#   lac web timeline "<name>"         year by year, with the holes marked
+#   lac web hotspots                  where the archive is dense
+#   lac web gaps                      where it is thin, and where it breaks
+#   lac web suggest [--dispatch]      what to do next — optionally as tasks
+#   lac web merge "<keep>" "<merge>"  two records, one thing
+#   lac web duplicates                names that are probably the same
+#
+# Everything here is SQL over data you already hold. No model, no API key, no
+# network. An LLM on top of this is better than an LLM without it, but the web
+# has to stand on its own — a group that can only reason about its own archive
+# while someone's card works does not own its archive.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_subject_links');" 2>/dev/null)" ] || {
+  echo "✗ the web is not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/011_web.sql" >&2; exit 3; }
+
+# Resolve a name to a subject id. Exact normalised match first, then a unique
+# prefix — never a fuzzy guess, because acting on the wrong subject silently is
+# worse than making someone type more.
+resolve_subject() {
+  local q="$1" id n
+  id="$(sq1 "SELECT lac_canonical(id) FROM lac_subjects
+              WHERE norm = lac_norm(:'q') AND merged_into IS NULL LIMIT 1;" -v q="$q")"
+  [ -n "$id" ] && { printf '%s' "$id"; return 0; }
+  n="$(sq1 "SELECT count(*) FROM lac_subjects
+             WHERE norm LIKE lac_norm(:'q') || '%' AND merged_into IS NULL;" -v q="$q")"
+  case "${n:-0}" in
+    0) echo "✗ no subject matching \"$q\"" >&2
+       echo "  try:  lac web entities" >&2; return 1 ;;
+    1) sq1 "SELECT lac_canonical(id) FROM lac_subjects
+             WHERE norm LIKE lac_norm(:'q') || '%' AND merged_into IS NULL LIMIT 1;" -v q="$q" ;;
+    *) echo "✗ \"$q\" matches $n subjects — be more specific:" >&2
+       sq "SELECT name, kind FROM lac_subjects
+            WHERE norm LIKE lac_norm(:'q') || '%' AND merged_into IS NULL
+            ORDER BY name LIMIT 10;" -v q="$q" >&2
+       return 1 ;;
+  esac
+}
+
+CMD="${1:-hotspots}"; shift 2>/dev/null || true
+
+case "$CMD" in
+
+build)
+  lac_need_name || exit 3
+  echo "▸ promoting entity facets into subjects…"
+  sq "SELECT new_subjects AS subjects, new_mentions AS mentions
+        FROM lac_web_promote(:'w');" -v w="$LAC_NAME"
+  echo "▸ rebuilding co-occurrence edges…"
+  E="$(sq1 "SELECT lac_web_link();")"
+  printf '  %s edge(s)\n\n' "${E:-0}"
+  sq "SELECT count(*) FILTER (WHERE merged_into IS NULL) AS subjects,
+             count(*) FILTER (WHERE auto) AS discovered
+        FROM lac_subjects;"
+  echo "  now:  lac web hotspots   ·   lac web gaps   ·   lac web suggest"
+  exit 0 ;;
+
+entities)
+  KIND=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --kind) KIND="${2:-}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [ "${LAC_JSON:-0}" = 1 ]; then
+    sqj "SELECT * FROM lac_v_hotspots
+          WHERE (:'k' = '' OR kind = :'k') ORDER BY documents DESC" -v k="$KIND"
+    exit 0
+  fi
+  sq "SELECT name, kind, documents AS docs, connections AS links, sources,
+             COALESCE(earliest::text,'') AS earliest, COALESCE(latest::text,'') AS latest
+        FROM lac_v_hotspots
+       WHERE (:'k' = '' OR kind = :'k')
+       ORDER BY documents DESC, connections DESC, name LIMIT 100;" -v k="$KIND"
+  exit 0 ;;
+
+profile)
+  Q="${1:-}"; [ -z "$Q" ] && { echo 'usage: lac web profile "<name>"' >&2; exit 1; }
+  ID="$(resolve_subject "$Q")" || exit 1
+
+  sq "SELECT name, kind,
+             (SELECT count(*) FROM lac_doc_subjects WHERE subject_id = :'i') AS documents,
+             COALESCE(note,'') AS note
+        FROM lac_subjects WHERE id = :'i';" -v i="$ID" -x
+
+  echo "── documents ───────────────────────────────────────────────"
+  sq "SELECT left(d.hash,12) AS hash,
+             COALESCE(w.when_date::text,'—') AS date,
+             w.date_source AS src,
+             left(COALESCE(d.title,'(untitled)'),40) AS title,
+             COALESCE(string_agg(DISTINCT s.name, ', '),'') AS held_by
+        FROM lac_doc_subjects ds
+        JOIN lac_docs d ON d.hash = ds.doc_hash
+        LEFT JOIN lac_v_doc_when w ON w.hash = d.hash
+        LEFT JOIN lac_contributions c ON c.doc_hash = d.hash
+        LEFT JOIN lac_sources s ON s.id = c.source_id
+       WHERE ds.subject_id = :'i'
+       GROUP BY d.hash, w.when_date, w.date_source, d.title
+       ORDER BY w.when_date NULLS LAST LIMIT 40;" -v i="$ID"
+
+  echo "── connected to ────────────────────────────────────────────"
+  sq "SELECT s.name, s.kind, l.weight AS shared_docs, l.relation
+        FROM lac_subject_links l
+        JOIN lac_subjects s
+          ON s.id = CASE WHEN l.from_id = :'i' THEN l.to_id ELSE l.from_id END
+       WHERE (l.from_id = :'i' OR l.to_id = :'i') AND s.merged_into IS NULL
+       ORDER BY l.weight DESC, s.name LIMIT 25;" -v i="$ID"
+
+  echo "── timeline ────────────────────────────────────────────────"
+  sq "SELECT yr AS year, documents FROM lac_v_subject_years
+       WHERE subject_id = :'i' ORDER BY yr;" -v i="$ID"
+
+  G="$(sq1 "SELECT string_agg(missing_year::text, ', ' ORDER BY missing_year)
+              FROM lac_v_timeline_gaps WHERE subject_id = :'i';" -v i="$ID")"
+  [ -n "${G:-}" ] && printf '  \033[33mmissing: %s\033[0m\n' "$G"
+  echo
+  exit 0 ;;
+
+graph)
+  Q="${1:-}"; DEPTH="${2:-2}"
+  [ -z "$Q" ] && { echo 'usage: lac web graph "<name>" [depth]' >&2; exit 1; }
+  case "$DEPTH" in ''|*[!0-9]*) DEPTH=2 ;; esac
+  [ "$DEPTH" -gt 4 ] && DEPTH=4      # the neighbourhood explodes; 4 is already a lot
+  ID="$(resolve_subject "$Q")" || exit 1
+  sq "WITH RECURSIVE nb(id, depth) AS (
+        SELECT :'i'::int, 0
+        UNION
+        SELECT CASE WHEN l.from_id = n.id THEN l.to_id ELSE l.from_id END, n.depth + 1
+          FROM nb n
+          JOIN lac_subject_links l
+            ON (l.from_id = n.id OR l.to_id = n.id)
+         WHERE n.depth < :'d'::int
+      )
+      SELECT nb.depth, s.name, s.kind,
+             (SELECT count(*) FROM lac_doc_subjects ds WHERE ds.subject_id = s.id) AS docs
+        FROM (SELECT id, min(depth) AS depth FROM nb GROUP BY id) nb
+        JOIN lac_subjects s ON s.id = nb.id
+       WHERE s.merged_into IS NULL
+       ORDER BY nb.depth, docs DESC, s.name LIMIT 200;" -v i="$ID" -v d="$DEPTH"
+  exit 0 ;;
+
+path)
+  A="${1:-}"; B="${2:-}"
+  [ -z "$A" ] || [ -z "$B" ] && { echo 'usage: lac web path "<a>" "<b>"' >&2; exit 1; }
+  IA="$(resolve_subject "$A")" || exit 1
+  IB="$(resolve_subject "$B")" || exit 1
+  # Shortest chain of shared documents between two subjects. This is the query
+  # that answers "how is this painting connected to that dealer" — the answer is
+  # a route through the archive, and every hop is a document you can go read.
+  sq "WITH RECURSIVE walk(id, path, names, depth) AS (
+        SELECT :'a'::int, ARRAY[:'a'::int], ARRAY[(SELECT name FROM lac_subjects WHERE id = :'a'::int)], 0
+        UNION ALL
+        SELECT nxt.id,
+               walk.path || nxt.id,
+               walk.names || s.name,
+               walk.depth + 1
+          FROM walk
+          JOIN LATERAL (
+            SELECT CASE WHEN l.from_id = walk.id THEN l.to_id ELSE l.from_id END AS id
+              FROM lac_subject_links l
+             WHERE l.from_id = walk.id OR l.to_id = walk.id
+          ) nxt ON true
+          JOIN lac_subjects s ON s.id = nxt.id
+         WHERE NOT nxt.id = ANY(walk.path)      -- no cycles
+           AND walk.depth < 5                   -- and no runaway search
+      )
+      SELECT depth AS hops, array_to_string(names, '  →  ') AS route
+        FROM walk WHERE id = :'b'::int
+       ORDER BY depth LIMIT 5;" -v a="$IA" -v b="$IB"
+  exit 0 ;;
+
+timeline)
+  Q="${1:-}"; [ -z "$Q" ] && { echo 'usage: lac web timeline "<name>"' >&2; exit 1; }
+  ID="$(resolve_subject "$Q")" || exit 1
+  sq "WITH span AS (
+        SELECT min(yr) AS lo, max(yr) AS hi FROM lac_v_subject_years WHERE subject_id = :'i'
+      )
+      SELECT g.yr AS year,
+             COALESCE(y.documents, 0) AS documents,
+             CASE WHEN COALESCE(y.documents,0) = 0
+                  THEN '◻ MISSING'
+                  ELSE repeat('█', LEAST(y.documents, 40)::int) END AS bar
+        FROM span
+        CROSS JOIN LATERAL generate_series(span.lo, span.hi) AS g(yr)
+        LEFT JOIN lac_v_subject_years y ON y.subject_id = :'i' AND y.yr = g.yr
+       WHERE span.lo IS NOT NULL
+       ORDER BY g.yr;" -v i="$ID"
+  exit 0 ;;
+
+hotspots)
+  if [ "${LAC_JSON:-0}" = 1 ]; then
+    sqj "SELECT * FROM lac_v_hotspots ORDER BY connections DESC, documents DESC LIMIT 50"; exit 0
+  fi
+  echo "── where the archive is dense ──────────────────────────────"
+  sq "SELECT name, kind, documents AS docs, connections AS links, sources,
+             COALESCE(earliest::text,'') || ' … ' || COALESCE(latest::text,'') AS span
+        FROM lac_v_hotspots
+       ORDER BY connections DESC, documents DESC LIMIT 25;"
+  exit 0 ;;
+
+gaps)
+  echo "── holes inside a covered span ─────────────────────────────"
+  sq "SELECT name, kind, from_yr || '–' || to_yr AS covered,
+             string_agg(missing_year::text, ', ' ORDER BY missing_year) AS missing
+        FROM lac_v_timeline_gaps
+       GROUP BY subject_id, name, kind, from_yr, to_yr
+       ORDER BY count(*) DESC, name LIMIT 25;"
+  echo "── resting on a single source ──────────────────────────────"
+  sq "SELECT name, kind, documents AS docs
+        FROM lac_v_hotspots WHERE sources <= 1 AND documents >= 2
+       ORDER BY documents DESC LIMIT 15;"
+  echo "── named but connected to nothing ──────────────────────────"
+  sq "SELECT name, kind, documents AS docs
+        FROM lac_v_hotspots WHERE connections = 0
+       ORDER BY documents DESC LIMIT 15;"
+  # Only when the corpus actually holds code. A research archive must never be
+  # told to go and write unit tests.
+  if [ -n "$(sq1 "SELECT to_regclass('public.lac_v_code_gaps');" 2>/dev/null)" ] \
+     && [ "$(sq1 "SELECT files FROM lac_v_code_gaps;" 2>/dev/null)" != "0" ]; then
+    echo "── and in the code ─────────────────────────────────────────"
+    sq "SELECT * FROM lac_v_code_gaps;" -x
+  fi
+  echo "  turn these into work:  lac web suggest --dispatch"
+  echo
+  exit 0 ;;
+
+suggest)
+  DISPATCH=0; LIMIT=20; KIND=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dispatch) DISPATCH=1; shift ;;
+      --limit)    LIMIT="${2:-20}"; shift 2 ;;
+      --kind)     KIND="${2:-}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$LIMIT" in ''|*[!0-9]*) LIMIT=20 ;; esac
+
+  if [ "$DISPATCH" != 1 ]; then
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT * FROM lac_v_all_suggestions
+            WHERE (:'k' = '' OR kind = :'k')
+            ORDER BY priority, kind LIMIT :'n'::int" -v k="$KIND" -v n="$LIMIT"
+      exit 0
+    fi
+    sq "SELECT priority AS pri, kind, left(detail, 78) AS suggestion
+          FROM lac_v_all_suggestions
+         WHERE (:'k' = '' OR kind = :'k')
+         ORDER BY priority, kind LIMIT :'n'::int;" -v k="$KIND" -v n="$LIMIT"
+    echo "  file these as work:  lac web suggest --dispatch"
+    echo
+    exit 0
+  fi
+
+  lac_need_name || exit 3
+  # Filing the same suggestion every night would bury the board, so a suggestion
+  # already open as a task is skipped. This is the same idea as the reconciler:
+  # emit work on drift, not on a schedule.
+  # Withdraw first. A suggestion that stopped being true should leave the board
+  # BEFORE new work is added, or a nightly run shows a growing pile in which the
+  # done and the outstanding look identical.
+  GONE="$(sq1 "SELECT lac_withdraw_suggestions(:'w');" -v w="$LAC_NAME")" || GONE=""
+  [ -n "${GONE:-}" ] && [ "$GONE" != "0" ] && printf '  withdrew %s task(s) that are no longer suggested\n' "$GONE"
+
+  N="$(sq1 "WITH s AS (
+              SELECT kind, title, detail, priority, key FROM lac_v_all_suggestions
+               WHERE (:'k' = '' OR kind = :'k')
+               ORDER BY priority, kind LIMIT :'n'::int
+            ), ins AS (
+              INSERT INTO lac_tasks (title, detail, lane_tag, priority, raised_by, state, suggestion_key)
+              SELECT s.title, s.detail || E'\n\n(proposed by lac web suggest)',
+                     'research', s.priority, :'w', 'open', s.key
+                FROM s
+               -- Dedupe on the KEY, not the title: two files can share a title
+               -- and one file's suggestion must not suppress another's.
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM lac_tasks t
+                  WHERE t.suggestion_key = s.key AND t.state IN ('open','claimed','blocked'))
+              RETURNING 1
+            )
+            SELECT count(*) FROM ins;" -v k="$KIND" -v n="$LIMIT" -v w="$LAC_NAME")" || {
+    echo "✗ filing suggestions failed — nothing was written" >&2; exit 1; }
+  # An empty result and a zero result are NOT the same thing. Reporting "filed
+  # 0" after a failed write is how this shipped broken twice: the command looked
+  # successful and the board stayed empty for a reason nobody could see.
+  [ -z "${N:-}" ] && { echo "✗ filing suggestions returned nothing — treat as failed" >&2; exit 1; }
+  printf '  filed %s task(s) — already-open suggestions were skipped\n' "$N"
+  echo "  see them:  cboard   ·   work them:  lac work"
+  echo
+  exit 0 ;;
+
+merge)
+  KEEP="${1:-}"; GONE="${2:-}"
+  [ -z "$KEEP" ] || [ -z "$GONE" ] && { echo 'usage: lac web merge "<keep>" "<merge away>"' >&2; exit 1; }
+  lac_need_name || exit 3
+  IK="$(resolve_subject "$KEEP")" || exit 1
+  IG="$(resolve_subject "$GONE")" || exit 1
+  [ "$IK" = "$IG" ] && { echo "✗ those are already the same subject" >&2; exit 1; }
+  # A merge is a redirect, never a delete: every citation that pointed at the
+  # losing record still resolves, and the merge can be undone when the next
+  # document says it was two people after all.
+  sq1 "UPDATE lac_doc_subjects ds SET subject_id = :'k'::int
+        WHERE subject_id = :'g'::int
+          AND NOT EXISTS (SELECT 1 FROM lac_doc_subjects x
+                           WHERE x.doc_hash = ds.doc_hash AND x.subject_id = :'k'::int);" \
+      -v k="$IK" -v g="$IG" >/dev/null
+  sq1 "DELETE FROM lac_doc_subjects WHERE subject_id = :'g'::int;" -v g="$IG" >/dev/null
+  sq1 "UPDATE lac_subjects
+          SET merged_into = :'k'::int,
+              aka = (SELECT array_agg(DISTINCT x) FROM unnest(
+                       (SELECT aka FROM lac_subjects WHERE id = :'k'::int)
+                       || ARRAY[(SELECT name FROM lac_subjects WHERE id = :'g'::int)]) x)
+        WHERE id = :'g'::int;" -v k="$IK" -v g="$IG" >/dev/null
+  sq1 "UPDATE lac_subjects SET aka = (
+         SELECT array_agg(DISTINCT x) FROM unnest(
+           aka || ARRAY[(SELECT name FROM lac_subjects WHERE id = :'g'::int)]) x)
+        WHERE id = :'k'::int;" -v k="$IK" -v g="$IG" >/dev/null
+  sq "SELECT name AS kept, aka AS also_known_as FROM lac_subjects WHERE id = :'k'::int;" -v k="$IK"
+  echo "  edges are stale until:  lac web build"
+  exit 0 ;;
+
+duplicates)
+  if [ "$(sq1 "SELECT lac_fuzzy_available();")" != "t" ]; then
+    echo "pg_trgm/fuzzystrmatch are not installed — merge proposals are unavailable." >&2
+    echo "Exact-name resolution still works; everything else in the web is unaffected." >&2
+    exit 0
+  fi
+  sq "SELECT keep_name, merge_name, kind, similarity, edits
+        FROM lac_v_merge_candidates
+       ORDER BY similarity DESC LIMIT 30;"
+  echo "  merge one:  lac web merge \"<keep>\" \"<merge away>\""
+  echo
+  exit 0 ;;
+
+*)
+  sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
+  exit 1 ;;
+esac

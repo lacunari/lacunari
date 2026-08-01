@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# connectors/spec-kit — run a GitHub Spec Kit plan as an real fleet.
+#
+#   connectors/spec-kit specs/001-my-feature/tasks.md [--goal "Ship the feature"]
+#   connectors/spec-kit specs/*/tasks.md --lane build
+#
+# Spec Kit (github/spec-kit) turns a specification into a plan and then into
+# tasks.md. It stops there: tasks.md is a FILE. Nothing claims a task, nothing
+# stops two of the twenty-four supported agents taking the same one, nothing
+# knows what is already done, and nothing survives the terminal being closed.
+#
+# That file is the front half of this pipeline and we are the back half, so this
+# reads it into the queue rather than reinventing the planning it already did.
+#
+# What survives the trip, because Spec Kit already writes it down:
+#
+#   T001        → external_id, so re-importing updates rather than duplicates
+#   [P]         → parallelisable. A task WITHOUT it must wait for the previous
+#                 task in its phase, which is exactly what "not parallel" means
+#   [US1]       → the user story, kept as a lane tag so a story stays together
+#   src/x.py    → declared as a path the task will touch, so the claim LOCKS it
+#   - [x]       → already finished upstream; imported closed, not re-queued
+#   Phase 2     → "Foundational (blocking prerequisites)", so everything in
+#                 later phases depends on it finishing
+#
+# The file paths are the happy accident. Spec Kit writes an explicit path into
+# almost every task, which is precisely the declaration `ctask paths` needs — so
+# two agents cannot both rewrite src/models/user.py without either tool having
+# been designed with the other in mind.
+#
+# Safe to re-run. Ingest is keyed on (source, external_id).
+set -u
+FILES=(); LANE=""; GOAL=""; SRC="spec-kit"; DRY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lane)   LANE="${2:-}"; shift 2 ;;
+    --goal)   GOAL="${2:-}"; shift 2 ;;
+    --source) SRC="${2:-spec-kit}"; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) FILES+=("$1"); shift ;;
+  esac
+done
+[ "${#FILES[@]}" -eq 0 ] && { echo 'usage: spec-kit <tasks.md...> [--goal "..."] [--lane <lane>]' >&2; exit 1; }
+command -v lac >/dev/null 2>&1 || { echo "✗ lac is not on PATH (run ./install.sh)" >&2; exit 3; }
+PY="$(command -v python3 || true)"
+[ -z "$PY" ] && { echo "✗ python3 is required" >&2; exit 3; }
+
+PARSED="$(mktemp)"; trap 'rm -f "$PARSED"' EXIT
+
+SPEC_LANE="$LANE" "$PY" - "${FILES[@]}" > "$PARSED" <<'PYEOF'
+import json, os, re, sys
+
+# - [ ] T005 [P] [US1] Implement auth middleware in src/middleware/auth.py
+LINE = re.compile(r'^\s*-\s*\[( |x|X)\]\s*(T\d+)\s*(.*)$')
+PHASE = re.compile(r'^\s*#{1,4}\s*Phase\s+(\d+)\s*[:.]?\s*(.*)$', re.I)
+STORY = re.compile(r'\[(US\d+)\]')
+PAR   = re.compile(r'\[P\]')
+# A path is a token with a slash and an extension. Deliberately conservative:
+# a wrong path declaration locks a file nobody is touching, which is worse than
+# declaring none at all.
+PATH  = re.compile(r'(?<![\w/])((?:[\w.\-]+/)+[\w.\-]+\.[A-Za-z0-9]{1,8})')
+
+out, lane_default = [], os.environ.get("SPEC_LANE") or ""
+for path in sys.argv[1:]:
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception as e:
+        sys.stderr.write("spec-kit: cannot read %s: %s\n" % (path, e))
+        continue
+
+    phase_no, phase_name, prev_in_phase = 0, "", None
+    blocking_phase, last_of_blocking = None, None
+    for raw in text.splitlines():
+        ph = PHASE.match(raw)
+        if ph:
+            phase_no = int(ph.group(1))
+            phase_name = ph.group(2).strip()
+            prev_in_phase = None          # sequencing restarts each phase
+            # Spec Kit names one phase "Foundational (blocking prerequisites)".
+            # Everything after it genuinely cannot start until it is done, and
+            # importing that as ordinary sequencing would let a [P] task in a
+            # later phase start immediately.
+            if re.search(r"foundational|blocking", phase_name, re.I):
+                blocking_phase = phase_no
+            continue
+        m = LINE.match(raw)
+        if not m:
+            continue
+        checked, tid, rest = m.group(1).lower() == "x", m.group(2), m.group(3)
+
+        story = STORY.search(rest)
+        story = story.group(1) if story else ""
+        parallel = bool(PAR.search(rest))
+        title = PAR.sub("", STORY.sub("", rest)).strip(" .-")
+        paths = sorted(set(PATH.findall(rest)))
+
+        out.append({
+            "external_id": tid,
+            "title": title[:180] or tid,
+            "detail": "From %s\nPhase %s%s%s" % (
+                path, phase_no or "?",
+                (" — " + phase_name) if phase_name else "",
+                ("\nUser story: " + story) if story else ""),
+            # A story is kept as the lane so one story's work stays together and
+            # can be given to one person or one agent.
+            "lane": lane_default or (story.lower() if story else "build"),
+            # Earlier phases are more urgent; Spec Kit already ordered them.
+            "priority": min(max(phase_no or 3, 1), 5),
+            "state": "done" if checked else "open",
+            "_paths": paths,
+            "_parallel": parallel,
+            "_phase": phase_no,
+            # [P] means "parallelisable: different files, no blocking
+            # dependencies", so a [P] task waits for nothing. Anything WITHOUT
+            # it waits for whatever came before it in the phase.
+            "_after": None if parallel else prev_in_phase,
+            "_blocking_phase": blocking_phase,
+            "_file": path,
+        })
+        # A task without [P] is sequential: the next one waits for it. A task
+        # WITH [P] does not become a barrier for what follows.
+        prev_in_phase = tid
+
+json.dump(out, sys.stdout)
+PYEOF
+
+N="$("$PY" -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$PARSED" 2>/dev/null || echo 0)"
+[ "${N:-0}" -eq 0 ] && { echo "✗ no Spec Kit tasks found — is that a tasks.md?" >&2; exit 1; }
+printf '▸ parsed %s task(s)\n' "$N"
+
+if [ "$DRY" = 1 ]; then
+  "$PY" -c '
+import json, sys
+for t in json.load(open(sys.argv[1])):
+    print("  %-6s p%s %-8s %-40s %s%s" % (
+        t["external_id"], t["priority"], t["lane"], t["title"][:40],
+        ",".join(t["_paths"]) or "-",
+        "" if not t["_after"] else "  (after %s)" % t["_after"]))' "$PARSED"
+  exit 0
+fi
+
+# ── 1. the tasks themselves, idempotently ────────────────────────────────────
+"$PY" -c '
+import json, sys
+for t in json.load(open(sys.argv[1])):
+    print(json.dumps({k: v for k, v in t.items() if not k.startswith("_")}))' "$PARSED" \
+  | lac ingest --source "$SRC" || exit 1
+
+# ── 2. paths and sequencing, which ingest does not carry ─────────────────────
+# A second pass on purpose: ingest is the stable, documented surface for "this
+# thing exists", and bending it to also express locks and dependencies would
+# make every other connector pay for a Spec Kit detail.
+NP=0; ND=0
+while IFS=$'\t' read -r kind eid arg; do
+  [ -z "${kind:-}" ] && continue
+  ID="$(lac task ext "$SRC" "$eid" 2>/dev/null)" || continue
+  [ -z "${ID:-}" ] && continue
+  case "$kind" in
+    PATH) lac task paths "$ID" "$arg" >/dev/null 2>&1 && NP=$((NP+1)) ;;
+    DEP)  DID="$(lac task ext "$SRC" "$arg" 2>/dev/null)" || continue
+          [ -n "${DID:-}" ] && lac task dep "$ID" needs "$DID" >/dev/null 2>&1 && ND=$((ND+1)) ;;
+  esac
+done <<EOF
+$("$PY" -c '
+import json, sys
+rows = json.load(open(sys.argv[1]))
+# The last task of the foundational phase blocks every task in a later phase.
+# Importing that as ordinary sequencing would let a [P] task in a later phase
+# start immediately, which is the opposite of "blocking prerequisites".
+blocking = [t for t in rows if t.get("_blocking_phase") and t["_phase"] == t["_blocking_phase"]]
+gate = blocking[-1]["external_id"] if blocking else None
+for t in rows:
+    for p in t["_paths"]:
+        print("PATH\t%s\t%s" % (t["external_id"], p))
+    if t["_after"]:
+        print("DEP\t%s\t%s" % (t["external_id"], t["_after"]))
+    elif gate and t.get("_blocking_phase") and t["_phase"] > t["_blocking_phase"]:
+        print("DEP\t%s\t%s" % (t["external_id"], gate))' "$PARSED")
+EOF
+
+printf '  declared %s path lock(s) and %s dependency link(s)\n' "$NP" "$ND"
+echo
+echo "  the plan is now a queue:"
+echo "    lac board                 watch it"
+echo "    lac work                  an agent drains it"
+echo "    ctask holds                 who is holding which file"
+[ -n "$GOAL" ] && echo "  attach a goal:  lac goal add \"$GOAL\""
+echo

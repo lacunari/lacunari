@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# connectors/github-issues — mirror GitHub issues into the fleet.
+#
+#   connectors/github-issues acme/api [lane] [--closed]
+#
+# Needs the `gh` CLI, already authenticated. Safe to run repeatedly and safe to
+# run from cron: ingest is keyed on (source, external_id), so re-syncing the
+# same issue updates it rather than creating another task.
+#
+#   */15 * * * *  connectors/github-issues acme/api backend
+set -u
+REPO_SLUG="${1:-}"; LANE="${2:-backend}"
+[ -z "$REPO_SLUG" ] && { echo 'usage: github-issues <owner/repo> [lane] [--closed]' >&2; exit 1; }
+shift 2>/dev/null || true; [ $# -gt 0 ] && [ "${1:-}" = "$LANE" ] && shift
+
+STATE=open
+[ "${1:-}" = "--closed" ] && STATE=all
+
+command -v gh   >/dev/null 2>&1 || { echo "✗ the gh CLI is not installed" >&2; exit 3; }
+command -v lac >/dev/null 2>&1 || { echo "✗ lac is not on PATH (run ./install.sh)" >&2; exit 3; }
+
+# --state all also brings closed issues, which is what lets a closed issue close
+# the task here. Without it a task lingers after the issue is done upstream.
+gh issue list --repo "$REPO_SLUG" --state "$STATE" --limit 500 \
+   --json number,title,body,url,state \
+  | python3 -c '
+import json, sys
+repo = sys.argv[1]
+items = json.load(sys.stdin)
+for i in items:
+    i["repository"] = {"nameWithOwner": repo}
+print(json.dumps(items))' "$REPO_SLUG" \
+  | lac ingest --source github --map gh --lane "$LANE"

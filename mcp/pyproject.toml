@@ -1,0 +1,28 @@
+[project]
+name = "lacunari-mcp"
+version = "0.1.0"
+description = "MCP server for Lacunari — join a shared agent fleet from any MCP client"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "mcp>=1.2.0",
+    "psycopg[binary]>=3.1",
+    # Transitive (mcp -> pyjwt[crypto] -> cryptography), constrained on purpose.
+    # cryptography 49.0.0 was published as an sdist with no macOS wheels, so an
+    # unconstrained install tries to compile it and fails on any machine without a
+    # matching Rust toolchain. 48.x ships universal2 + manylinux wheels, so this
+    # installs with zero compilation everywhere.
+    # Safe to relax once 49.x has wheels: pip install -U 'cryptography>=49'
+    "cryptography>=42,<49",
+]
+
+[project.scripts]
+lacunari-mcp = "lacunari_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["lacunari_mcp"]

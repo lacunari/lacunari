@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# cask — put a question in front of a human and record that you're waiting.
+#   cask "question" ["detail"] [priority]     lower priority = more urgent (default 100)
+#   cask list                                 the open queue
+# Pairs with `crule`: a gate that returns require-approval routes here.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+if [ "${1:-}" = "list" ]; then
+  if [ "${LAC_JSON:-0}" = 1 ]; then
+    sqj "SELECT id, question, detail, priority, raised_by, created_at
+           FROM lac_decisions WHERE resolved_at IS NULL
+          ORDER BY priority, created_at"
+    exit 0
+  fi
+  sq "SELECT id, priority AS prio, raised_by, to_char(created_at,'MM-DD HH24:MI') AS asked, question
+        FROM lac_decisions WHERE resolved_at IS NULL
+       ORDER BY priority ASC, created_at ASC;"
+  exit 0
+fi
+
+Q="${1:-}"; D="${2:-}"; P="${3:-100}"
+[ -z "$Q" ] && { echo 'usage: cask "question" ["detail"] [priority]   |   cask list' >&2; exit 1; }
+lac_is_int "$P" || { echo "✗ priority must be an integer (got: $P)" >&2; exit 1; }
+lac_need_name || exit 3
+
+ID="$(sq1 "INSERT INTO lac_decisions(question,detail,priority,raised_by)
+           VALUES (:'q', :'d', :p, :'a') RETURNING id;" \
+          -v q="$Q" -v d="$D" -v p="$P" -v a="$LAC_NAME")"
+[ -n "$ID" ] && echo "✓ decision #$ID raised: $Q" || { echo "✗ failed to raise" >&2; exit 1; }

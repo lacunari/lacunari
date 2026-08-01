@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# planners/codebase — decompose a goal against a CODE corpus.
+#
+# planners/offline reads a research archive: timeline gaps, corroboration,
+# single-source claims. Pointed at a repository it produced "Corroborate Model
+# Tier from a second source", which is nonsense — a codebase has no timeline
+# and only ever has one source.
+#
+# Same contract, different shape of missing: undocumented modules, files nothing
+# names, symbols nothing uses, files no test mentions, files far larger than
+# their neighbours. No model, no network.
+set -u
+
+PY=""
+for p in python3 /usr/bin/python3; do command -v "$p" >/dev/null 2>&1 && { PY="$p"; break; }; done
+[ -z "$PY" ] && { echo '{"atomic":true,"subtasks":[]}'; exit 1; }
+
+PYSRC="$(mktemp)"; trap 'rm -f "$PYSRC"' EXIT
+cat > "$PYSRC" <<'PYEOF'
+import json, sys
+
+try:
+    ctx = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+
+node     = ctx.get("node") or {}
+goal     = ctx.get("goal") or {}
+code     = (ctx.get("code") or {})
+depth    = int(ctx.get("depth") or 0)
+maxdepth = int(ctx.get("max_depth") or 4)
+title    = (node.get("title") or "").strip()
+
+subs = []
+def add(t, detail="", pri=3, atomic=False, mins=60):
+    if t:
+        subs.append({"title": t[:180], "detail": detail[:900],
+                     "priority": pri, "atomic": atomic, "est_minutes": mins})
+
+leaf = depth >= maxdepth - 1
+
+# Concrete, measured, and each names a file someone can open.
+for s in (code.get("suggestions") or [])[:10]:
+    kind = s.get("kind")
+    mins = {"undocumented": 45, "untested": 120, "unused_symbol": 20,
+            "orphan_file": 30, "oversized": 180}.get(kind, 60)
+    add(s.get("title") or "", s.get("detail") or "", int(s.get("priority") or 3),
+        atomic=True, mins=mins)
+
+# Nothing measured yet — the corpus has not been indexed, or the goal is being
+# opened before any ingestion. Say so as work rather than inventing structure.
+if not subs:
+    stats = code.get("stats") or {}
+    if not stats.get("files"):
+        add("Index the codebase",
+            "lac doc index <path> --source <name>, then lac doc extract. "
+            "Nothing below can be computed until this has run.",
+            pri=1, atomic=True, mins=30)
+        add("Build the web over it", "lac web build", pri=2, atomic=True, mins=10)
+    elif leaf:
+        add(title or (goal.get("title") or "Investigate"),
+            "Depth limit reached; this is the work itself.", pri=3, atomic=True, mins=120)
+    else:
+        add("Map the entry points",
+            "Which files does nothing else name? Those are entry points or dead "
+            "code: lac doc find, then lac_v_code_files.", pri=2, mins=60)
+        add("Document the modules nobody has described",
+            "%s file(s) across %s language(s) are indexed."
+            % (stats.get("files"), stats.get("languages")), pri=3, mins=120)
+        add("Establish where coverage is thinnest", "", pri=3, mins=120)
+
+print(json.dumps({"atomic": False, "subtasks": subs[:12]}))
+PYEOF
+
+exec "$PY" "$PYSRC"

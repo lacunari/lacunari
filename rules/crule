@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# crule — the policy gate. The pluggable governance HOOK: every
+# side-effecting action is checked HERE before it runs, and the active policy set
+# decides allow / require-approval / deny by EXIT CODE, so any tool can gate on it:
+#
+#     crule check deploy-fix        && ./do-deploy.sh      # 0 = allow → proceed
+#     crule check money-transfer    || cask "approve? ..." # 2 = require-approval → ask a human
+#
+# Core ships ONE policy — the Autonomy Charter — as policies/default.rules. A DOMAIN
+# injects its OWN governance (HIPAA, legal privilege, budget caps, consent) by DROPPING
+# a <domain>.rules file into the policies dir — no Core file is edited. Policies STACK and
+# the MOST-RESTRICTIVE verdict wins (a domain can only TIGHTEN the default, never loosen it).
+#
+# Exit codes (the gate contract):
+#   0  allow             — ACT tier: proceed
+#   2  require-approval  — ASK tier: route to a human (observability/cask) and wait
+#   1  deny              — refuse and log
+#   3  usage / error
+#
+#   crule check   <action> [context] [-q]   the gate (exit 0 allow / 2 ask / 1 deny)
+#   crule explain <action> [context]        show every policy's match + the winner
+#   crule policies                           list the active policy files
+#   crule show    <policy>                   print a policy file
+#   crule path                               print the policies dir
+#
+# Policies live in $CRULE_DIR (default: rules/policies in this repo). Your rules live in
+# the dropped-in policy files, never in this script.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+POLICY_DIR="${CRULE_DIR:-$REPO/rules/policies}"
+DEFAULT_POLICY="default.rules"
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# canonicalise a decision word (accept a few synonyms) -> allow|require-approval|deny|""
+canon() {
+  case "$1" in
+    allow|act|ok|permit)                   echo allow;;
+    ask|require-approval|approval|review)  echo require-approval;;
+    deny|block|refuse|forbid)              echo deny;;
+    *)                                     echo "";;
+  esac
+}
+# severity for MOST-RESTRICTIVE-wins:  allow < require-approval < deny
+sev() {
+  case "$1" in
+    allow)            echo 0;;
+    require-approval) echo 1;;
+    deny)             echo 2;;
+    *)                echo -1;;
+  esac
+}
+# gate exit code for a decision
+exitcode() {
+  case "$1" in
+    allow)            echo 0;;
+    require-approval) echo 2;;
+    deny)             echo 1;;
+    *)                echo 3;;
+  esac
+}
+
+# active_policies — one absolute path per line; default.rules FIRST, then the rest
+# alphabetically. Non-recursive: examples/ and other subdirs are ignored, so a shipped
+# sample policy stays inert until it is copied INTO this dir.
+active_policies() {
+  local d="$POLICY_DIR" f base
+  shopt -s nullglob
+  [ -f "$d/$DEFAULT_POLICY" ] && echo "$d/$DEFAULT_POLICY"
+  for f in "$d"/*.rules; do
+    base="$(basename "$f")"
+    [ "$base" = "$DEFAULT_POLICY" ] && continue
+    echo "$f"
+  done
+}
+
+# match_in_file <file> <lowercased-action> — FIRST matching rule wins within a file.
+# prints "pattern|decision" and returns 0, or returns 1 if nothing matched.
+match_in_file() {
+  local file="$1" action="$2" line pat dec lpat
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"                       # strip trailing comment
+    read -r pat dec _ <<< "$line"            # first two whitespace fields
+    [ -z "${pat:-}" ] && continue            # blank / comment-only line
+    dec="$(canon "$(lc "${dec:-}")")"
+    [ -z "$dec" ] && continue                # malformed decision — skip
+    lpat="$(lc "$pat")"
+    # unquoted RHS inside [[ ]] = glob match; '*' is a legit catch-all pattern
+    # Unquoted RHS on purpose: policy patterns are globs.
+    # shellcheck disable=SC2053
+    if [[ "$action" == $lpat ]]; then
+      printf '%s|%s' "$lpat" "$dec"; return 0
+    fi
+  done < "$file"
+  return 1
+}
+
+# evaluate <lowercased-action> — walk the stack, keep the winner.
+# Sets globals R_DEC (decision) and R_PROV (winning "policy:pattern").
+# Tie-break key = sev·specificity·domain (3 digits): deny beats ask beats allow; on a tie a
+# specific pattern beats the '*' catch-all, and a domain policy beats the Core default — so a
+# domain that explicitly names an action OWNS the verdict even at equal severity.
+evaluate() {
+  local action="$1" file base m pat dec s spec dom key
+  local best_dec="" best_prov="" best_key=""
+  while IFS= read -r file; do
+    m="$(match_in_file "$file" "$action")" || continue
+    pat="${m%%|*}"; dec="${m#*|}"
+    s="$(sev "$dec")"; [ "$s" -lt 0 ] && continue
+    spec=1; [ "$pat" = "*" ] && spec=0
+    base="$(basename "$file")"
+    dom=1; [ "$base" = "$DEFAULT_POLICY" ] && dom=0
+    key=$(printf '%d%d%d' "$s" "$spec" "$dom")
+    if [ -z "$best_key" ] || [ "$key" -gt "$best_key" ]; then
+      best_key="$key"; best_dec="$dec"; best_prov="$base:$pat"
+    fi
+  done < <(active_policies)
+  if [ -z "$best_dec" ]; then                # nothing matched anywhere → fail-safe ASK
+    best_dec="require-approval"; best_prov="(no policy matched — fail-safe ASK)"
+  fi
+  R_DEC="$best_dec"; R_PROV="$best_prov"
+}
+
+# ── subcommands ──────────────────────────────────────────────────────────────
+cmd_check() {
+  local quiet=0 args=() a
+  for a in "$@"; do case "$a" in -q|--quiet) quiet=1;; *) args+=("$a");; esac; done
+  local action_raw="${args[0]:-}" context="${args[1]:-}"
+  [ -z "$action_raw" ] && { echo 'usage: crule check <action> [context] [-q]' >&2; exit 3; }
+  local action; action="$(lc "$action_raw")"
+  evaluate "$action"
+  if [ "$quiet" -eq 0 ]; then
+    local icon; case "$R_DEC" in
+      allow) icon="✓";; require-approval) icon="⚠";; deny) icon="✗";; *) icon="?";; esac
+    local ctx=""; [ -n "$context" ] && ctx="  {$context}"
+    printf '%s %s: %s%s  [%s]\n' "$icon" "$R_DEC" "$action_raw" "$ctx" "$R_PROV"
+  fi
+  exit "$(exitcode "$R_DEC")"
+}
+
+cmd_explain() {
+  local action_raw="${1:-}" context="${2:-}"
+  [ -z "$action_raw" ] && { echo 'usage: crule explain <action> [context]' >&2; exit 3; }
+  local action; action="$(lc "$action_raw")"
+  printf '\n  crule explain: %s' "$action_raw"
+  [ -n "$context" ] && printf '  {%s}' "$context"
+  printf '\n  policies dir: %s\n' "$POLICY_DIR"
+  printf '  %s\n' "----------------------------------------------------------------"
+  printf '  %-24s %-16s %s\n' "POLICY" "MATCHED-RULE" "DECISION"
+  local file base m pat dec
+  while IFS= read -r file; do
+    base="$(basename "$file")"
+    if m="$(match_in_file "$file" "$action")"; then
+      pat="${m%%|*}"; dec="${m#*|}"
+      printf '  %-24s %-16s %s\n' "$base" "$pat" "$dec"
+    else
+      printf '  %-24s %-16s %s\n' "$base" "(no match)" "-"
+    fi
+  done < <(active_policies)
+  evaluate "$action"
+  printf '  %s\n' "----------------------------------------------------------------"
+  printf '  WINNER (most-restrictive): %s → %s   [exit %s]\n\n' \
+    "$R_PROV" "$R_DEC" "$(exitcode "$R_DEC")"
+}
+
+cmd_policies() {
+  printf '\n  ACTIVE POLICY SET   (%s)\n' "$POLICY_DIR"
+  printf '  %s\n' "--------------------------------------------------------------"
+  local file base n=0 rules tag
+  while IFS= read -r file; do
+    base="$(basename "$file")"
+    rules=$(grep -vcE '^[[:space:]]*(#|$)' "$file" 2>/dev/null || echo 0)
+    tag=""; [ "$base" = "$DEFAULT_POLICY" ] && tag="   ← Core default (Autonomy Charter)"
+    printf '  %-24s %s rules%s\n' "$base" "$rules" "$tag"
+    n=$((n+1))
+  done < <(active_policies)
+  [ "$n" -eq 0 ] && echo "  (no .rules files — the gate fail-safes every action to require-approval)"
+  printf '  %s\n' "--------------------------------------------------------------"
+  printf '  %s active polic(y/ies) · most-restrictive-wins across the stack\n\n' "$n"
+}
+
+cmd_show() {
+  local p="${1:-}"; [ -z "$p" ] && { echo 'usage: crule show <policy>' >&2; exit 3; }
+  local base f
+  base="$(basename "${p%.rules}")"
+  f="$POLICY_DIR/$base.rules"
+  [ -f "$f" ] || { echo "✗ no such policy: $p (try: crule policies)" >&2; exit 3; }
+  cat "$f"
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+CMD="${1:-}"; shift 2>/dev/null || true
+case "$CMD" in
+  check)         cmd_check "$@";;
+  explain|why)   cmd_explain "$@";;
+  policies|list|ls) cmd_policies;;
+  show|cat)      cmd_show "$@";;
+  path)          echo "$POLICY_DIR";;
+  ""|-h|--help|help)
+    cat >&2 <<'USAGE'
+crule — the policy gate
+  crule check   <action> [context] [-q]   the gate — exit 0 allow / 2 require-approval / 1 deny
+  crule explain <action> [context]        show every policy's match + the most-restrictive winner
+  crule policies                           list the active policy files
+  crule show    <policy>                   print a policy file
+  crule path                               print the policies dir
+Policies dir: $CRULE_DIR (default <repo>/rules/policies)
+Core ships policies/default.rules (the Autonomy Charter). A DOMAIN drops its own
+<domain>.rules into the same dir to STACK stricter rules — most-restrictive-wins.
+USAGE
+    exit 3;;
+  *)
+    echo "✗ unknown command: $CMD (try: crule help)" >&2; exit 3;;
+esac

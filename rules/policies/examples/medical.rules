@@ -1,0 +1,23 @@
+# medical.rules — SAMPLE domain policy (HIPAA-style). NOT part of the domain-agnostic Core.
+#
+# This is a TEMPLATE that proves how a DOMAIN plugs its own governance into the Lacunari
+# WITHOUT editing any Core file. A medical/clinical deployment ACTIVATES it by copying it into
+# the active policies dir (`crule path`); it then STACKS on top of default.rules and, because
+# the engine is most-restrictive-wins, it can only ADD constraints:
+#
+#     cp examples/medical.rules "$(crule path)/"     # activate for this deployment
+#     crule check phi-access     # → require-approval (2)   (this file names it)
+#     crule check data-export    # → deny (1)               (this file escalates it)
+#     rm "$(crule path)/medical.rules"               # deactivate — Core is untouched
+#
+# It lives under policies/examples/ so it is INERT in a stock Core (the active-set glob is
+# non-recursive) — Core stays domain-agnostic until a domain deliberately drops this in.
+#
+# FORMAT is identical to default.rules:  <action-glob>  <decision>   # comment
+
+phi-access*     require-approval   # access Protected Health Information → human gate
+patient-data*   require-approval
+deidentify*     require-approval   # re-identification risk → human review
+data-export*    deny               # bulk export of clinical data → hard deny
+export-phi*     deny
+share-external* deny               # no external sharing of PHI, ever

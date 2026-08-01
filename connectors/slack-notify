@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# connectors/slack-notify — the two commands that wire Slack up.
+#
+#   connectors/slack-notify https://hooks.slack.com/services/XXX [lanes]
+#
+# Registers an outbound hook and drains it once so you see a message
+# immediately. After that, keep the outbox moving from cron:
+#
+#   */2 * * * *  LAC_DSN=... lac hook drain
+#
+# It is an outbox on purpose: if Slack is down, messages queue and retry with
+# backoff rather than blocking a worker or being lost.
+set -u
+URL="${1:-}"; LANES="${2:-}"
+[ -z "$URL" ] && { echo 'usage: slack-notify <webhook-url> [lane,lane]' >&2; exit 1; }
+case "$URL" in https://hooks.slack.com/*) : ;; *) echo "! that does not look like a Slack webhook URL" >&2 ;; esac
+
+lac hook add slack "$URL" --template slack ${LANES:+--lanes "$LANES"} \
+  --events task.blocked,task.done,task.created
+echo
+echo "Sending a test message…"
+lac hook test slack

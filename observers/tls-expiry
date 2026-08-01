@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Does this host's certificate have enough days left?
+#   observers/tls-expiry <host[:port]> [min-days]
+set -u
+HOST="${1:-${LAC_COMPONENT:-}}"; MIN="${2:-30}"
+[ -z "$HOST" ] && { echo "no host given"; exit 2; }
+case "$HOST" in *:*) : ;; *) HOST="$HOST:443" ;; esac
+
+command -v openssl >/dev/null 2>&1 || { echo "openssl not installed"; exit 2; }
+END="$(echo | timeout 15 openssl s_client -connect "$HOST" -servername "${HOST%%:*}" 2>/dev/null \
+        | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)"
+[ -z "$END" ] && { echo "could not read a certificate from $HOST"; exit 2; }
+
+# BSD and GNU date disagree about parsing; try both before giving up.
+EPOCH="$(date -j -f '%b %d %T %Y %Z' "$END" +%s 2>/dev/null \
+      || date -d "$END" +%s 2>/dev/null)" || true
+[ -z "${EPOCH:-}" ] && { echo "could not parse the expiry date: $END"; exit 2; }
+
+DAYS=$(( (EPOCH - $(date +%s)) / 86400 ))
+[ "$DAYS" -ge "$MIN" ] && exit 0
+echo "certificate for $HOST expires in ${DAYS} day(s), below the ${MIN}-day floor"
+exit 1

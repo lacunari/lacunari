@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# lac-peer — connect two catalogues without either surrendering it.
+#
+#   lac peer export [--with-text] > catalogue.json     publish what you hold
+#   lac peer add kew https://kew.example/catalogue.json
+#   lac peer pull kew                                  fetch their catalogue
+#   lac peer diff kew                                  what they have that we don't
+#   lac peer search "arnhem"                           across every catalogue
+#   lac peer fetch kew <hash>                          get the bytes for one
+#   lac peer list
+#
+# ── How it works ─────────────────────────────────────────────────────────────
+# A manifest is JSON: hashes and metadata, not archives. Publish it with
+# whatever already serves files — nginx, S3, a GitHub raw URL, a file on a USB
+# stick. No database port is exposed and no daemon is added.
+#
+# Because documents are content-addressed, merging is a union: the same document
+# has the same hash on both servers, so there is no "who wins" question. What
+# you get is a diff.
+#
+# ── The rule ─────────────────────────────────────────────────────────────────
+# A peer's catalogue is EVIDENCE, NOT AUTHORITY. Pulling never overwrites your
+# metadata. If you both hold the same bytes under different titles or dates,
+# both readings are kept and `lac peer diff` shows the disagreement. A
+# federation that silently normalises everyone's metadata into one row destroys
+# exactly what a second opinion was worth.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_peer_docs');" 2>/dev/null)" ] || {
+  echo "✗ federation is not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/009_federation.sql" >&2; exit 3; }
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@" | awk '{print $1}'
+  elif command -v shasum   >/dev/null 2>&1; then shasum -a 256 "$@" | awk '{print $1}'
+  else echo "✗ neither sha256sum nor shasum is available" >&2; return 3; fi
+}
+
+peer_id() {
+  local n="$1" id
+  id="$(sq1 "SELECT id FROM lac_sources WHERE name = :'n' AND kind = 'peer';" -v n="$n")"
+  [ -z "$id" ] && { echo "✗ no peer '$n' (try: lac peer list)" >&2; return 1; }
+  printf '%s' "$id"
+}
+
+CMD="${1:-list}"; shift 2>/dev/null || true
+
+case "$CMD" in
+
+export)
+  WITH_TEXT=0
+  [ "${1:-}" = "--with-text" ] && WITH_TEXT=1
+  NAME="${LAC_CATALOGUE_NAME:-${LAC_NAME:-unnamed-catalogue}}"
+  BASE="${LAC_FETCH_BASE:-}"   # optional: where a peer can GET the bytes
+  # Built by Postgres so the JSON is correct by construction rather than by
+  # careful quoting in shell.
+  sq1 "SELECT json_build_object(
+         'catalogue', :'name',
+         'version', 1,
+         'generated_at', now(),
+         'documents', COALESCE(json_agg(doc), '[]'::json))::text
+       FROM (
+         SELECT json_strip_nulls(json_build_object(
+                  'hash', d.hash,
+                  'title', d.title,
+                  'media_type', d.media_type,
+                  'size_bytes', d.size_bytes,
+                  'doc_date', d.doc_date,
+                  'place', d.place,
+                  'word_count', t.word_count,
+                  'subjects', (SELECT COALESCE(json_agg(s.name), '[]'::json)
+                                 FROM lac_doc_subjects ds
+                                 JOIN lac_subjects s ON s.id = ds.subject_id
+                                WHERE ds.doc_hash = d.hash),
+                  'body', CASE WHEN :with_text = 1 THEN left(t.body, 200000) END,
+                  'fetch', CASE WHEN :'base' <> '' THEN :'base' || '/' || d.hash END
+                )) AS doc
+           FROM lac_docs d
+           LEFT JOIN lac_doc_text t ON t.doc_hash = d.hash
+          ORDER BY d.added_at
+       ) x;" -v name="$NAME" -v with_text="$WITH_TEXT" -v base="$BASE"
+  exit 0 ;;
+
+add)
+  NAME="${1:-}"; URL="${2:-}"
+  if [ -z "$NAME" ] || [ -z "$URL" ]; then
+    echo 'usage: lac peer add <name> <catalogue-url-or-path>' >&2; exit 1; fi
+  sq1 "INSERT INTO lac_sources(name, kind, peer_url, trust)
+       VALUES (:'n', 'peer', :'u', 'unrated')
+       ON CONFLICT (name) DO UPDATE SET kind='peer', peer_url=excluded.peer_url
+       RETURNING id;" -v n="$NAME" -v u="$URL" >/dev/null || exit 1
+  echo "✓ peer '$NAME' → $URL"
+  echo "  now:  lac peer pull $NAME"
+  exit 0 ;;
+
+list)
+  sq "SELECT peer, left(COALESCE(peer_url,'-'),40) AS catalogue, they_hold, overlap,
+             new_to_us, title_conflicts AS conflicts, we_hold_they_do_not AS ours_only,
+             to_char(last_sync,'MM-DD HH24:MI') AS last_sync
+        FROM lac_v_federation ORDER BY peer;"
+  exit 0 ;;
+
+pull)
+  NAME="${1:-}"
+  [ -z "$NAME" ] && { echo 'usage: lac peer pull <name>' >&2; exit 1; }
+  PID="$(peer_id "$NAME")" || exit 1
+  URL="$(sq1 "SELECT COALESCE(peer_url,'') FROM lac_sources WHERE id = :i;" -v i="$PID")"
+  [ -z "$URL" ] && { echo "✗ peer '$NAME' has no catalogue URL" >&2; exit 1; }
+  lac_need_name || exit 3
+
+  TMP="$(mktemp)"; trap 'rm -f "$TMP"' EXIT
+  case "$URL" in
+    http://*|https://*)
+      command -v curl >/dev/null 2>&1 || { echo "✗ curl is needed to pull a peer" >&2; exit 3; }
+      curl -sS -m 120 -o "$TMP" "$URL" || {
+        sq1 "INSERT INTO lac_peer_syncs(peer_id, by_whom, ok, detail)
+             VALUES (:i, :'w', false, 'could not fetch the catalogue');" \
+            -v i="$PID" -v w="$LAC_NAME" >/dev/null
+        echo "✗ could not fetch $URL" >&2; exit 1; } ;;
+    file://*) cp "${URL#file://}" "$TMP" 2>/dev/null || { echo "✗ cannot read ${URL#file://}" >&2; exit 1; } ;;
+    *)        cp "$URL" "$TMP" 2>/dev/null || { echo "✗ cannot read $URL" >&2; exit 1; } ;;
+  esac
+  [ -s "$TMP" ] || { echo "✗ the catalogue is empty" >&2; exit 1; }
+
+  # Validate before touching anything: a truncated download must not half-apply.
+  DOCS="$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+docs = d.get("documents")
+if not isinstance(docs, list):
+    sys.exit("manifest has no documents array")
+for x in docs:
+    if not isinstance(x, dict) or not x.get("hash"):
+        sys.exit("a manifest entry has no hash")
+print(json.dumps(docs))' "$TMP" 2>&1)" || { echo "✗ $DOCS" >&2; exit 1; }
+
+  N="$(printf '%s' "$DOCS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+  BEFORE="$(sq1 "SELECT count(*) FROM lac_peer_docs WHERE peer_id = :i;" -v i="$PID")"
+
+  # One statement for the whole manifest. Their metadata lands in THEIR row;
+  # nothing in lac_docs is touched.
+  sq1 "INSERT INTO lac_peer_docs
+         (peer_id, hash, title, media_type, size_bytes, doc_date, place,
+          subjects, word_count, body, fetch_url, last_seen)
+       SELECT :i,
+              e->>'hash',
+              e->>'title',
+              e->>'media_type',
+              (e->>'size_bytes')::bigint,
+              (e->>'doc_date')::date,
+              e->>'place',
+              COALESCE((SELECT array_agg(v::text) FROM jsonb_array_elements_text(
+                          CASE WHEN jsonb_typeof(e->'subjects')='array'
+                               THEN e->'subjects' ELSE '[]'::jsonb END) v), '{}'),
+              (e->>'word_count')::int,
+              e->>'body',
+              e->>'fetch',
+              now()
+         FROM jsonb_array_elements(:'j'::jsonb) e
+        WHERE e->>'hash' ~ '^[0-9a-f]{64}\$'
+       ON CONFLICT (peer_id, hash) DO UPDATE SET
+         title = excluded.title, media_type = excluded.media_type,
+         size_bytes = excluded.size_bytes, doc_date = excluded.doc_date,
+         place = excluded.place, subjects = excluded.subjects,
+         word_count = excluded.word_count,
+         body = COALESCE(excluded.body, lac_peer_docs.body),
+         fetch_url = excluded.fetch_url, last_seen = now();" \
+      -v i="$PID" -v j="$DOCS" >/dev/null || { echo "✗ could not store the catalogue" >&2; exit 1; }
+
+  AFTER="$(sq1 "SELECT count(*) FROM lac_peer_docs WHERE peer_id = :i;" -v i="$PID")"
+  NEWTOUS="$(sq1 "SELECT count(*) FROM lac_peer_docs p
+                   WHERE p.peer_id = :i
+                     AND NOT EXISTS (SELECT 1 FROM lac_docs d WHERE d.hash = p.hash);" -v i="$PID")"
+  sq1 "INSERT INTO lac_peer_syncs(peer_id, by_whom, documents, new_to_us)
+       VALUES (:i, :'w', :n, :nu);" -v i="$PID" -v w="$LAC_NAME" -v n="$N" -v nu="$NEWTOUS" >/dev/null
+
+  printf '✓ %s: %s document(s) in their catalogue (%s newly listed)\n' \
+    "$NAME" "$N" "$(( ${AFTER:-0} - ${BEFORE:-0} ))"
+  printf '  %s they hold that we do not · %s overlap\n' \
+    "${NEWTOUS:-0}" "$(( ${AFTER:-0} - ${NEWTOUS:-0} ))"
+  CONF="$(sq1 "SELECT count(*) FROM lac_v_peer_diff WHERE peer = :'n' AND title_differs;" -v n="$NAME")"
+  [ "${CONF:-0}" != "0" ] && printf '  %s document(s) we both hold but title differently — lac peer diff %s --conflicts\n' "$CONF" "$NAME"
+  printf '\n  next:  lac peer diff %s\n' "$NAME"
+  exit 0 ;;
+
+diff)
+  NAME="${1:-}"; shift 2>/dev/null || true
+  [ -z "$NAME" ] && { echo 'usage: lac peer diff <name> [--theirs|--ours|--conflicts]' >&2; exit 1; }
+  peer_id "$NAME" >/dev/null || exit 1
+  MODE="theirs"
+  case "${1:-}" in
+    --theirs)    MODE=theirs ;;
+    --ours)      MODE=ours ;;
+    --conflicts) MODE=conflicts ;;
+    "")          MODE=theirs ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+  case "$MODE" in
+    theirs)
+      if [ "${LAC_JSON:-0}" = 1 ]; then
+        sqj "SELECT * FROM lac_v_peer_diff WHERE peer = :'n' AND NOT we_hold_it ORDER BY their_date NULLS LAST" -v n="$NAME"; exit 0; fi
+      printf '\n  THEY HOLD, WE DO NOT\n\n'
+      sq "SELECT short_hash, COALESCE(their_date::text,'-') AS date,
+                 left(their_title,44) AS title, COALESCE(word_count,0) AS words,
+                 CASE WHEN fetch_url IS NULL THEN 'ask them' ELSE 'fetchable' END AS bytes
+            FROM lac_v_peer_diff WHERE peer = :'n' AND NOT we_hold_it
+           ORDER BY their_date NULLS LAST LIMIT 50;" -v n="$NAME" ;;
+    ours)
+      printf '\n  WE HOLD, THEY DO NOT\n\n'
+      sq "SELECT left(d.hash,12) AS short_hash, COALESCE(d.doc_date::text,'-') AS date,
+                 left(COALESCE(d.title,'(untitled)'),44) AS title
+            FROM lac_docs d
+           WHERE NOT EXISTS (SELECT 1 FROM lac_peer_docs p
+                              JOIN lac_sources s ON s.id = p.peer_id
+                             WHERE s.name = :'n' AND p.hash = d.hash)
+           ORDER BY d.added_at LIMIT 50;" -v n="$NAME" ;;
+    conflicts)
+      printf '\n  SAME DOCUMENT, DIFFERENT READING  (neither is corrected)\n\n'
+      sq "SELECT short_hash, left(our_title,32) AS ours, left(their_title,32) AS theirs,
+                 COALESCE(our_date::text,'-') AS our_date, COALESCE(their_date::text,'-') AS their_date
+            FROM lac_v_peer_diff
+           WHERE peer = :'n' AND we_hold_it AND (title_differs OR date_differs)
+           LIMIT 50;" -v n="$NAME" ;;
+  esac
+  echo
+  exit 0 ;;
+
+search)
+  Q="$*"
+  [ -z "$Q" ] && { echo 'usage: lac peer search "words"' >&2; exit 1; }
+  # Local and every peer at once, so "does anyone have anything on X" is one
+  # question. Peers who published text are searchable without holding a byte.
+  printf '\n  ACROSS EVERY CATALOGUE: %s\n\n' "$Q"
+  sq "SELECT src AS held_by, short_hash, left(title,40) AS title, we_have
+        FROM (
+          SELECT 'us'::text AS src, left(d.hash,12) AS short_hash,
+                 COALESCE(d.title,'(untitled)') AS title, 'yes'::text AS we_have,
+                 ts_rank(t.tsv, websearch_to_tsquery('english', :'q')) AS rank
+            FROM lac_doc_text t JOIN lac_docs d ON d.hash = t.doc_hash
+           WHERE t.tsv @@ websearch_to_tsquery('english', :'q')
+          UNION ALL
+          SELECT s.name, left(p.hash,12), COALESCE(p.title,'(untitled)'),
+                 CASE WHEN EXISTS (SELECT 1 FROM lac_docs d2 WHERE d2.hash = p.hash)
+                      THEN 'yes' ELSE 'no' END,
+                 ts_rank(p.tsv, websearch_to_tsquery('english', :'q'))
+            FROM lac_peer_docs p JOIN lac_sources s ON s.id = p.peer_id
+           WHERE p.tsv @@ websearch_to_tsquery('english', :'q')
+        ) x ORDER BY rank DESC LIMIT 30;" -v q="$Q"
+  echo
+  exit 0 ;;
+
+fetch)
+  NAME="${1:-}"; WHAT="${2:-}"
+  if [ -z "$NAME" ] || [ -z "$WHAT" ]; then
+    echo 'usage: lac peer fetch <peer> <hash>' >&2; exit 1; fi
+  PID="$(peer_id "$NAME")" || exit 1
+  lac_need_name || exit 3
+  ROW="$(sq1 "SELECT hash || E'\037' || COALESCE(fetch_url,'') || E'\037' || COALESCE(title,'')
+                FROM lac_peer_docs WHERE peer_id = :i AND hash LIKE :'h' || '%' LIMIT 1;" \
+             -v i="$PID" -v h="$WHAT")"
+  [ -z "$ROW" ] && { echo "✗ $NAME does not list a document starting $WHAT" >&2; exit 1; }
+  IFS=$'\037' read -r HASH URL TITLE <<< "$ROW"
+  [ -z "$URL" ] && { echo "✗ they did not publish a fetch URL for that document" >&2
+                     echo "  ask them for the bytes, then: lac doc add <file> --source $NAME" >&2; exit 1; }
+  [ -n "$(sq1 "SELECT 1 FROM lac_docs WHERE hash = :'h';" -v h="$HASH")" ] && {
+    echo "we already hold ${HASH:0:12} — nothing to fetch"; exit 0; }
+
+  TMP="$(mktemp)"; trap 'rm -f "$TMP"' EXIT
+  case "$URL" in
+    http://*|https://*) curl -sS -m 300 -o "$TMP" "$URL" || { echo "✗ fetch failed" >&2; exit 1; } ;;
+    file://*)           cp "${URL#file://}" "$TMP" || { echo "✗ cannot read the file" >&2; exit 1; } ;;
+    *)                  cp "$URL" "$TMP" || { echo "✗ cannot read $URL" >&2; exit 1; } ;;
+  esac
+
+  # Verify before storing. A peer that serves the wrong bytes — by mistake or
+  # otherwise — must not be able to put them in your library under a hash that
+  # says they are something else.
+  GOT="$(sha256_of "$TMP")"
+  if [ "$GOT" != "$HASH" ]; then
+    echo "✗ the bytes do not match the hash they published." >&2
+    echo "  expected ${HASH:0:16}…  got ${GOT:0:16}…  — nothing was stored" >&2
+    exit 1
+  fi
+  "$REPO/bin/lac-doc" add "$TMP" --source "$NAME" --title "${TITLE:-fetched from $NAME}" >/dev/null \
+    || { echo "✗ could not store it" >&2; exit 1; }
+  printf '✓ fetched %s from %s — verified and added\n' "${HASH:0:12}" "$NAME"
+  exit 0 ;;
+
+*)
+  sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+  exit 1 ;;
+esac

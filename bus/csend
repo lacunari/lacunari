@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# csend — post a message to the fleet bus.
+#   csend [#channel] "message"        (channel defaults to #general)
+# Identify yourself with LAC_NAME (e.g. export LAC_NAME=ada-researcher).
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+CH="general"
+if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; shift; fi
+M="$*"
+[ -z "$M" ] && { echo 'usage: csend [#channel] "message"' >&2; exit 1; }
+lac_need_name || exit 3
+
+# RETURNING sender, and report THAT — not what we asked for. In team mode the
+# server overwrites the sender with the connected role, so echoing $LAC_NAME
+# would cheerfully tell you the message went out under a name it did not.
+ACTUAL="$(sq1 "INSERT INTO lac_messages(sender,msg,channel) VALUES (:'s', :'m', :'c') RETURNING sender;" \
+             -v s="$LAC_NAME" -v m="$M" -v c="$CH")" || exit 1
+[ -z "$ACTUAL" ] && { echo "✗ send failed" >&2; exit 1; }
+if [ "$ACTUAL" != "$LAC_NAME" ]; then
+  echo "✓ sent as $ACTUAL to #$CH"
+  echo "  (LAC_NAME is '$LAC_NAME', but this fleet assigns identity from your database role)" >&2
+else
+  echo "✓ sent as $ACTUAL to #$CH"
+fi

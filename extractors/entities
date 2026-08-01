@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# extractors/entities — who and what a document is about.
+#
+#   stdout            nothing (the text extractors already handled that)
+#   $LAC_META_FILE  entity.person / entity.place / entity.org / entity.work
+#                     / entity.event / entity.date facets
+#
+# These facets are what `lac web build` promotes into subjects, mentions and
+# edges. Everything here runs offline.
+#
+# Two tiers, and the difference is quality, not capability:
+#
+#   spaCy, if installed        real statistical NER
+#   otherwise                  patterns and a gazetteer
+#
+# The fallback is deliberately conservative. A research archive polluted with
+# thousands of junk entities is worse than one with fewer real ones, because
+# every junk entity becomes a spurious edge, a spurious hotspot and a spurious
+# suggestion — and the suggestion list is the product.
+#
+#   pip install spacy && python -m spacy download en_core_web_sm
+#
+# LAC_GAZETTEER=/path/to/file adds domain terms, one per line, as
+#   kind<TAB>name   e.g.   work<TAB>Portrait of a Young Man
+# which is how you teach it your own subject matter without touching code.
+set -u
+F="${1:-}"; [ -f "$F" ] || exit 0
+META="${LAC_META_FILE:-/dev/null}"
+
+note() { [ -n "${LAC_EXTRACT_DEBUG:-}" ] && printf 'entities: %s\n' "$*" >&2; return 0; }
+ERRSINK=/dev/null; [ -n "${LAC_EXTRACT_DEBUG:-}" ] && ERRSINK=/dev/stderr
+
+# Only look at things that are text. Running NER over a JPEG wastes a second per
+# file and finds nothing.
+case "${2:-}" in
+  text/*|application/json|application/xml|application/x-yaml|application/pdf|"") ;;
+  *) note "not text (${2:-}) — skipping"; exit 0 ;;
+esac
+
+# Same interpreter problem as extractors/exif: "python3 exists" is not "python3
+# can import spacy", and on macOS the architecture can flip between a shell and
+# a script. Probe, and fall back to any python at all for the pattern tier,
+# which needs nothing but the standard library.
+pick_python() {
+  local p a probe want="$1" cand=()
+  for p in "${LAC_PYTHON:-}" python3 python3.13 python3.12 python3.11 \
+           /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    [ -n "$p" ] || continue
+    command -v "$p" >/dev/null 2>&1 || continue
+    cand+=("$p")
+    if [ "$(uname -s)" = "Darwin" ] && command -v arch >/dev/null 2>&1; then
+      for a in arm64 x86_64; do cand+=("arch -$a $p"); done
+    fi
+  done
+  for p in "${cand[@]:-}"; do
+    [ -n "$p" ] || continue
+    probe="import sys"
+    [ -n "$want" ] && probe="import $want"
+    # $p may carry an `arch -arm64` prefix, so it must stay unquoted.
+    # shellcheck disable=SC2086
+    if $p -c "$probe" >/dev/null 2>&1; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+
+PY=""
+TIER="patterns"
+if PY="$(pick_python spacy)"; then
+  TIER="spacy"
+elif PY="$(pick_python '')"; then
+  TIER="patterns"
+else
+  note "no usable python3 — skipping"; exit 0
+fi
+note "tier=$TIER via $PY"
+
+# The body goes in a file rather than `python3 -c` on purpose: inside a
+# single-quoted -c string, one apostrophe in one comment silently truncates the
+# program, and the extractor then fails the way all extractors fail — quietly.
+PYSRC="$(mktemp)"; trap 'rm -f "$PYSRC"' EXIT
+cat > "$PYSRC" <<'PYEOF'
+import os, re, sys
+
+path = sys.argv[1]
+tier = os.environ.get("LAC_TIER", "patterns")
+try:
+    text = open(path, encoding="utf-8", errors="replace").read()
+except Exception:
+    sys.exit(0)
+
+# Cap the work. A 40 MB text file is not worth ten seconds of NER, and the
+# entities that matter are almost never only in the tail.
+LIMIT = int(os.environ.get("LAC_NER_MAX_CHARS", "400000"))
+text = text[:LIMIT]
+
+out = []   # (key, value)
+seen = set()
+def emit(kind, value):
+    v = " ".join(str(value).split()).strip(" .,;:–-")
+    if not (2 <= len(v) <= 120):
+        return
+    key = "entity." + kind
+    if (key, v.lower()) in seen:
+        return
+    seen.add((key, v.lower()))
+    out.append((key, v))
+
+# ── dates ────────────────────────────────────────────────────────────────────
+# Emitted in ISO so the facet trigger types them and they land on the timeline.
+MONTHS = {m.lower(): i + 1 for i, m in enumerate(
+    ["January","February","March","April","May","June","July",
+     "August","September","October","November","December"])}
+for m in re.finditer(r"\b(\d{1,2})\s+([A-Z][a-z]+)\s+(\d{4})\b", text):
+    mon = MONTHS.get(m.group(2).lower())
+    if mon:
+        emit("date", "%s-%02d-%02d" % (m.group(3), mon, int(m.group(1))))
+for m in re.finditer(r"\b([A-Z][a-z]+)\s+(\d{1,2}),\s*(\d{4})\b", text):
+    mon = MONTHS.get(m.group(1).lower())
+    if mon:
+        emit("date", "%s-%02d-%02d" % (m.group(3), mon, int(m.group(2))))
+for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
+    emit("date", m.group(0))
+
+# A bare year is a real signal for a historical archive — but only for years the
+# document does not already date precisely. Emitting 1942-01-01 alongside a real
+# 1942-07-03 puts a phantom January on the timeline and, because the date views
+# take the earliest, that phantom is the one that wins.
+precise_years = {v[:4] for k, v in out if k == "entity.date"}
+for m in re.finditer(r"\b(1[6-9]\d{2}|20[0-4]\d)\b", text):
+    if m.group(1) not in precise_years:
+        emit("date", "%s-01-01" % m.group(1))
+
+# ── a gazetteer, if one was supplied ─────────────────────────────────────────
+gaz = os.environ.get("LAC_GAZETTEER") or ""
+if gaz and os.path.exists(gaz):
+    low = text.lower()
+    try:
+        for line in open(gaz, encoding="utf-8", errors="replace"):
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#") or "\t" not in line:
+                continue
+            kind, name = line.split("\t", 1)
+            kind, name = kind.strip(), name.strip()
+            if name and name.lower() in low:
+                emit(kind, name)
+    except Exception:
+        pass
+
+if tier == "spacy":
+    try:
+        import spacy
+        try:
+            nlp = spacy.load(os.environ.get("LAC_SPACY_MODEL", "en_core_web_sm"))
+        except Exception:
+            sys.stderr.write("entities: spacy is installed but no model; "
+                             "python -m spacy download en_core_web_sm\n")
+            raise
+        # Parsing is the expensive part and we need none of it.
+        doc = nlp(text[:100000], disable=["parser", "lemmatizer"])
+        LABELS = {"PERSON": "person", "GPE": "place", "LOC": "place",
+                  "FAC": "place", "ORG": "org", "NORP": "org",
+                  "EVENT": "event", "WORK_OF_ART": "work"}
+        for ent in doc.ents:
+            k = LABELS.get(ent.label_)
+            if k:
+                emit(k, ent.text)
+    except Exception:
+        tier = "patterns"      # fall through rather than emit nothing
+
+if tier == "patterns":
+    # Runs of capitalised words. Crude, so it is fenced in hard: stopwords at
+    # the edges, a length cap, and no all-caps headings (which are titles, not
+    # names, and were the single largest source of junk when this was looser).
+    STOP = {"The","A","An","And","Or","But","If","In","On","At","To","From","By",
+            "For","With","Of","This","That","These","Those","It","Its","As","Was",
+            "Were","Is","Are","Be","Been","Has","Have","Had","We","They","He","She",
+            "His","Her","Their","Our","There","Then","When","While","After","Before",
+            "During","However","Report","Note","Notes","Page","Total","Subject"}
+    ORG_HINT = re.compile(r"\b(Museum|Museums|Rijksmuseum|Gallery|Galerie|Division|"
+                          r"Battalion|Regiment|Corps|Brigade|Company|Ministry|"
+                          r"Institute|Institut|Archive|Archives|Bank|University|"
+                          r"Universit|Commission|Kommando|Einsatzstab|Reichs|"
+                          r"Bibliothek|Collection|Foundation|Trust|Depot)\b")
+    PLACE_PREP = re.compile(r"\b(?:in|at|near|from|to|via)\s+$")
+
+    # Quoted or italicised titles are the best available signal for a work, and
+    # this runs FIRST: the pattern tier cannot tell "Portrait of a Young Man"
+    # from the name of a person, so whatever the quotes claim wins the span.
+    # Quoted does not mean titled. In any document that discusses software —
+    # a README, a design note, an issue — the quoted strings are overwhelmingly
+    # code, and indexing this project catalogued
+    # "SELECT id FROM lac_hooks WHERE name=:'n'" as a work of art.
+    CODEISH = re.compile(
+        r"(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bFROM\b|\bWHERE\b"
+        r"|\bNULL\b|\bfunction\b|\breturn\b|\bimport\b|\bexport\b|\bexec\b"
+        r"|[{}()\[\]<>|;=]|::|--|\$|_|/|\\)", re.I)
+    # A single shouted word is a heading or a log level, not a title.
+    SHOUT = re.compile(r"^[A-Z0-9 .!?-]+$")
+
+    for m in re.finditer(r"[“\"]([A-Z][^”\"\n]{3,70})[”\"]", text):
+        cand = m.group(1).strip()
+        if CODEISH.search(cand):
+            continue
+        if SHOUT.match(cand):
+            continue
+        if len(cand.split()) < 2:      # one word in quotes is a term, not a work
+            continue
+        emit("work", cand)
+    claimed = " || ".join(v.lower() for k, v in out if k == "entity.work")
+
+    # The connector must NOT consume the space after itself, or the word it was
+    # supposed to join can never match and "Jeu de Paume" is emitted as "Jeu de".
+    for m in re.finditer(r"\b([A-Z][a-zÀ-ſ]+(?:\s+(?:van|von|de|der|den|du|la|le))?"
+                         r"(?:\s+[A-Z][a-zÀ-ſ]+){0,3})\b", text):
+        phrase = m.group(1).strip()
+        parts = phrase.split()
+        while parts and parts[0] in STOP:
+            parts = parts[1:]
+        while parts and parts[-1] in STOP:
+            parts = parts[:-1]
+        if not parts:
+            continue
+        phrase = " ".join(parts)
+        if len(phrase) > 60:
+            continue
+        if phrase.lower() in claimed:
+            continue                # already spoken for by a quoted title
+        after_prep = bool(PLACE_PREP.search(text[max(0, m.start() - 12):m.start()]))
+        if ORG_HINT.search(phrase):
+            emit("org", phrase)
+        elif after_prep:
+            # "at Altaussee", "to Munich" — a single word IS the place name, and
+            # requiring two words silently lost every city in the corpus.
+            emit("place", phrase)
+        elif len(parts) >= 2:
+            emit("person", phrase)
+        # A lone capitalised word with no preposition in front of it is noise.
+
+for k, v in out[:500]:      # a hard cap: one document cannot flood the web
+    print("%s\t%s" % (k, v))
+PYEOF
+
+# shellcheck disable=SC2086
+LAC_TIER="$TIER" LAC_GAZETTEER="${LAC_GAZETTEER:-}" \
+$PY "$PYSRC" "$F" >> "$META" 2>>"$ERRSINK"
+
+exit 0

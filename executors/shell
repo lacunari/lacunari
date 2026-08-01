@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# executors/shell — run the task detail as a shell script.
+#
+# The simplest possible executor, and a useful one: it turns the task queue into
+# a durable, leased, escalating cron. Anything that can be scripted can be queued
+# from anywhere and will be run exactly once, by whichever node drains first.
+#
+#   ctask add auto "nightly backup" "$(cat backup.sh)" 3
+#
+# ⚠ This runs arbitrary commands from the database with the drainer's privileges.
+# Use it only where every peer that can write to `lac_tasks` is already trusted
+# to run commands on this machine. If that is not true, use a narrower executor.
+set -u
+
+TASK_ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --task-id) TASK_ID="${2:-}"; shift 2;;
+    *) shift;;
+  esac
+done
+
+SCRIPT="$(cat)"
+[ -z "$SCRIPT" ] && { echo "task #$TASK_ID has no detail to run"; exit 2; }
+# Not a one-liner with && || : when LAC_WORKDIR is unset the test
+# fails and the || branch would refuse every task.
+if [ -n "${LAC_WORKDIR:-}" ]; then
+  cd "$LAC_WORKDIR" || { echo "LAC_WORKDIR does not exist: $LAC_WORKDIR"; exit 2; }
+fi
+
+bash -s <<EOF
+set -euo pipefail
+$SCRIPT
+EOF

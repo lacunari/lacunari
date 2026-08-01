@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# cagent — the identity registry (table: lac_agents).
+#
+# Every agent is keyed by the human who owns it, its role, and the lanes it is
+# allowed to act on. Registration is what makes a name on the bus mean
+# something: `cwho` reads roles from here, and `cperm` answers "may this agent
+# do this?" from here.
+#
+#   cagent register <name> --owner <u> [--role <r>] [--model <m>] [--perms <csv>]
+#                          [--caps <csv>] [--license <l>] [--status <s>]
+#   cagent list [owner]                 the registry, optionally one owner's
+#   cagent whoami                       show + touch your own row
+#   cagent seen [name]                  bump last_seen
+#   cagent revoke <name>                set status=revoked (cperm then denies)
+#
+# Identify yourself with LAC_NAME.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+ROW_COLS="agent_name, owner_user AS owner, plan_license AS license, role,
+          model_tier AS model, array_to_string(permissions,',') AS perms, status"
+
+CMD="${1:-}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  register)
+    NAME="${1:-}"; shift 2>/dev/null || true
+    OWNER=""; ROLE="worker"; MODEL="default"; PERMS=""; LICENSE="unknown"; STATUS="active"; CAPS=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --owner)          OWNER="${2:-}";   shift 2;;
+        --role)           ROLE="${2:-}";    shift 2;;
+        --model)          MODEL="${2:-}";   shift 2;;
+        --perms)          PERMS="${2:-}";   shift 2;;
+        --license|--plan) LICENSE="${2:-}"; shift 2;;
+        --caps)           CAPS="${2:-}";    shift 2;;
+        --status)         STATUS="${2:-}";  shift 2;;
+        *) echo "unknown flag: $1" >&2; exit 1;;
+      esac
+    done
+    if [ -z "$NAME" ] || [ -z "$OWNER" ]; then
+      echo 'usage: cagent register <name> --owner <u> [--role <r>] [--model <m>] [--perms <csv>]' >&2; exit 1; fi
+    HAS_CAPS="$(sq1 "SELECT 1 FROM information_schema.columns
+                       WHERE table_name='lac_agents' AND column_name='capabilities';" 2>/dev/null)"
+    if [ -n "$HAS_CAPS" ]; then
+      CAP_COL=",capabilities"
+      CAP_VAL=",(SELECT COALESCE(array_agg(btrim(t)),'{}')
+                  FROM unnest(string_to_array(:'c', ',')) AS t WHERE btrim(t) <> '')"
+      CAP_UPD=",capabilities = excluded.capabilities"
+    else
+      CAP_COL=""; CAP_VAL=""; CAP_UPD=""
+    fi
+    OUT="$(sq1 "
+      INSERT INTO lac_agents(agent_name,owner_user,plan_license,role,model_tier,permissions,status,registered_at,last_seen$CAP_COL)
+      VALUES (:'n', :'o', :'l', :'r', :'m',
+              (SELECT COALESCE(array_agg(btrim(t)),'{}')
+                 FROM unnest(string_to_array(:'p', ',')) AS t WHERE btrim(t) <> ''),
+              :'s', now(), now()$CAP_VAL)
+      ON CONFLICT (agent_name) DO UPDATE SET
+        owner_user   = excluded.owner_user,
+        plan_license = excluded.plan_license,
+        role         = excluded.role,
+        model_tier   = excluded.model_tier,
+        permissions  = excluded.permissions,
+        status       = excluded.status,
+        last_seen    = now()$CAP_UPD
+      RETURNING agent_name;" \
+      -v n="$NAME" -v o="$OWNER" -v l="$LICENSE" -v r="$ROLE" -v m="$MODEL" -v p="$PERMS" -v s="$STATUS" -v c="$CAPS")"
+    [ -n "$OUT" ] || { echo "✗ register failed" >&2; exit 1; }
+    echo "✓ registered $NAME (owner=$OWNER role=$ROLE model=$MODEL status=$STATUS${CAPS:+ caps=$CAPS})"
+    sq "SELECT $ROW_COLS FROM lac_agents WHERE agent_name = :'n';" -v n="$NAME"
+    ;;
+
+  list)
+    OWNER="${1:-}"
+    sq "SELECT $ROW_COLS, to_char(last_seen,'MM-DD HH24:MI') AS last_seen
+          FROM lac_agents
+         WHERE (:'o' = '' OR owner_user = :'o')
+         ORDER BY owner_user, agent_name;" -v o="$OWNER"
+    ;;
+
+  whoami)
+    lac_need_name || exit 3
+    OUT="$(sq1 "UPDATE lac_agents SET last_seen=now() WHERE agent_name = :'n' RETURNING agent_name;" -v n="$LAC_NAME")"
+    if [ -z "$OUT" ]; then
+      echo "✗ $LAC_NAME is not registered — default-deny. Register with:" >&2
+      echo "   cagent register $LAC_NAME --owner <you> --role <r> --perms <csv>" >&2
+      exit 1
+    fi
+    sq "SELECT $ROW_COLS,
+               to_char(registered_at,'YYYY-MM-DD HH24:MI') AS registered,
+               to_char(last_seen,'MM-DD HH24:MI') AS last_seen
+          FROM lac_agents WHERE agent_name = :'n';" -v n="$LAC_NAME"
+    ;;
+
+  seen)
+    NAME="${1:-}"
+    if [ -z "$NAME" ]; then lac_need_name || exit 3; NAME="$LAC_NAME"; fi
+    OUT="$(sq1 "UPDATE lac_agents SET last_seen=now() WHERE agent_name = :'n' RETURNING agent_name;" -v n="$NAME")"
+    [ -n "$OUT" ] && echo "✓ touched $NAME" || { echo "✗ $NAME not registered" >&2; exit 1; }
+    ;;
+
+  revoke)
+    NAME="${1:-}"
+    [ -z "$NAME" ] && { echo 'usage: cagent revoke <name>' >&2; exit 1; }
+    OUT="$(sq1 "UPDATE lac_agents SET status='revoked' WHERE agent_name = :'n' RETURNING agent_name;" -v n="$NAME")"
+    [ -n "$OUT" ] && echo "✓ revoked $NAME — cperm will now deny it" || { echo "✗ $NAME not registered" >&2; exit 1; }
+    ;;
+
+  *)
+    sed -n '2,18p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# executors/openhands — run a queued task through OpenHands, headless.
+#
+#   export LAC_EXECUTOR="$PWD/executors/openhands"
+#   export LAC_OPENHANDS_YES=1        # required; see the warning below
+#   export LAC_WORKDIR=/path/to/repo
+#   tasks/lac-drain.sh
+#
+# This is the piece that closes the loop. Everything else in this project turns
+# an objective into claimable, path-locked, budgeted tasks; this is a program
+# that takes one of them and actually changes the code.
+#
+# ── ⚠ headless OpenHands is always-approve ──────────────────────────────────
+# Their documentation is explicit: "Headless mode always runs in always-approve
+# mode. The agent will execute all actions without any confirmation. This cannot
+# be changed." So this executor runs a program that will edit files, install
+# packages and run shell commands with no human in the loop, on whatever
+# directory you point it at.
+#
+# That is a reasonable thing to want and an unreasonable thing to do by
+# accident, so it refuses to start unless LAC_OPENHANDS_YES=1. An executor
+# that silently acquired that power the first time someone set LAC_EXECUTOR
+# would be a foot-gun with a queue attached.
+#
+# Point LAC_WORKDIR at a worktree or a container, not at the branch you care
+# about. `lac work` has no undo.
+#
+# ── what the task's declared paths are for ──────────────────────────────────
+# If the task declared paths (ctask paths), they are handed to the agent as the
+# scope it is expected to stay inside. Those same paths are locked for the life
+# of the claim, so no other worker is touching them — which is what makes it
+# safe to let something autonomous loose on them at all.
+#
+# Config:
+#   LAC_OPENHANDS_YES    required=1, acknowledges always-approve
+#   LAC_OPENHANDS_BIN    binary                  (default: openhands)
+#   LAC_OPENHANDS_ARGS   extra args, word-split  (default: none)
+#   LAC_WORKDIR          run here                (default: current directory)
+#   LAC_COST_FILE        written with cost, if the run reports any
+#
+# Exit 0 = done · 2 = refused, kept for a human, not retried · other = error.
+set -u
+
+TASK_ID=""; LANE=""; TITLE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --task-id) TASK_ID="${2:-}"; shift 2 ;;
+    --lane)    LANE="${2:-}";    shift 2 ;;
+    --title)   TITLE="${2:-}";   shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+DETAIL="$(cat)"
+
+# Refusals (exit 2) rather than errors: an unconfigured executor is a setup
+# problem for a human, not a failing task to retry for ever.
+[ "${LAC_OPENHANDS_YES:-}" = "1" ] || {
+  echo "refusing to run: headless OpenHands executes every action without confirmation."
+  echo "Set LAC_OPENHANDS_YES=1 to acknowledge, and point LAC_WORKDIR at a worktree."
+  exit 2; }
+
+BIN="${LAC_OPENHANDS_BIN:-openhands}"
+command -v "$BIN" >/dev/null 2>&1 || {
+  echo "openhands not found (set LAC_OPENHANDS_BIN)"; exit 2; }
+
+if [ -n "${LAC_WORKDIR:-}" ]; then
+  cd "$LAC_WORKDIR" || { echo "LAC_WORKDIR does not exist: $LAC_WORKDIR"; exit 2; }
+fi
+
+# ── the prompt ───────────────────────────────────────────────────────────────
+PROMPT="$(mktemp)"; OUT="$(mktemp)"
+trap 'rm -f "$PROMPT" "$OUT"' EXIT
+
+# The role brief for this lane, if there is one — so `ctask add backend "..."`
+# gets the backend-engineer brief without anyone wiring it up, exactly as it
+# does for the claude-code executor.
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+ROLE_DIR="${CROLE_DIR:-$REPO/roles}"
+BRIEF=""
+[ -n "$LANE" ] && [ -f "$ROLE_DIR/$LANE.md" ] && BRIEF="$(cat "$ROLE_DIR/$LANE.md")"
+
+{
+  [ -n "$BRIEF" ] && printf '%s\n\n---\n\n' "$BRIEF"
+  [ -n "$TITLE" ] && printf '%s\n\n' "$TITLE"
+  printf '%s\n' "$DETAIL"
+
+  # Scope. The task already declared what it will touch and the claim already
+  # locked it, so telling the agent is free and keeps it from wandering into
+  # files another worker holds.
+  if [ -n "${LAC_DSN:-}" ] && [ -n "$TASK_ID" ] && command -v psql >/dev/null 2>&1; then
+    PATHS="$(psql "$LAC_DSN" -tAqc \
+      "SELECT string_agg(path, E'\n  - ') FROM lac_task_paths WHERE task_id = ${TASK_ID}" 2>/dev/null || true)"
+    if [ -n "${PATHS:-}" ]; then
+      printf '\nScope — this task declared it will touch:\n  - %s\n' "$PATHS"
+      printf 'Stay inside those files. Anything else is held by another worker.\n'
+    fi
+  fi
+
+  # The definition of done, so "finished" means the same thing to the agent and
+  # to whoever reviews it.
+  printf '\nWhen finished, state briefly what you changed and why.\n'
+  printf 'If the task cannot be completed as written, say so and stop rather than guessing.\n'
+} > "$PROMPT"
+
+# ── run it ───────────────────────────────────────────────────────────────────
+# -f rather than -t: a task detail can contain quotes, newlines and $ signs, and
+# passing it as a single shell argument is how that becomes a mangled prompt or
+# a command injection.
+# shellcheck disable=SC2086
+"$BIN" --headless -f "$PROMPT" ${LAC_OPENHANDS_ARGS:-} > "$OUT" 2>&1
+RC=$?
+
+# ── cost, if it said ─────────────────────────────────────────────────────────
+# Optional by contract; absence just means no cost data, never a failure.
+if [ -n "${LAC_COST_FILE:-}" ] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$OUT" "$LAC_COST_FILE" <<'PY' 2>/dev/null || true
+import re, sys
+try:
+    text = open(sys.argv[1], errors="replace").read()
+except Exception:
+    raise SystemExit(0)
+# OpenHands reports an accumulated cost line. Match a dollar amount rather than
+# a fixed phrase, and take the LAST one: the total is printed at the end, and
+# grabbing the first would report the cost of the opening step as the whole run.
+m = re.findall(r'(?:cost|Cost)[^\n$]*\$\s*([0-9]+\.[0-9]+)', text)
+if m:
+    open(sys.argv[2], "w").write("cost_micros=%d\n" % round(float(m[-1]) * 1_000_000))
+PY
+fi
+
+# ── report ───────────────────────────────────────────────────────────────────
+# Trimmed: the whole transcript in a task's result column makes the board
+# unreadable, and the full log is on the machine that ran it.
+tail -c 4000 "$OUT"
+
+# OpenHands does not document its exit codes, so anything non-zero is reported
+# as an error rather than guessed at. An error blocks the task with the message
+# attached, which is recoverable; silently calling a failed run "done" is not.
+if [ "$RC" -ne 0 ]; then
+  echo
+  echo "openhands exited $RC"
+  exit "$RC"
+fi
+exit 0

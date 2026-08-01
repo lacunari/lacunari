@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# lac-admin — manage who is on the fleet. Team mode only.
+#
+#   lac-admin adduser <name> [--perms <csv>] [--role <r>] [--owner <u>]
+#                              [--admin] [--password <pw>]
+#   lac-admin list                          members, lanes, last seen
+#   lac-admin revoke <name>                 cut access immediately
+#   lac-admin restore <name>                undo a revoke
+#   lac-admin perms <name> <csv>            change which lanes they may act on
+#   lac-admin audit [name] [limit]          who did what
+#   lac-admin check                         verify team mode is actually enforcing
+#
+# Run this as an ADMINISTRATOR of the database, not as a member:
+#   export LAC_ADMIN_DSN='postgres://postgres:…@host:5432/lac'
+#
+# Members get their own DSN, printed by `adduser`. Never hand out the admin one.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+DSN="${LAC_ADMIN_DSN:-${LAC_DSN:-}}"
+if [ -z "$DSN" ]; then
+  echo "✗ set LAC_ADMIN_DSN to an administrative connection, e.g." >&2
+  echo "    export LAC_ADMIN_DSN='postgres://postgres:pw@localhost:5432/lac'" >&2
+  exit 3
+fi
+# SQL goes in on STDIN, never via -c. psql only performs :'var' interpolation on
+# input it parses itself; with -c the string is handed straight to the server and
+# the placeholders arrive literally. Same contract as lib/lacdb.sh.
+P()  { local sql="$1"; shift; printf '%s' "$sql" | psql "$DSN" -v ON_ERROR_STOP=1 "$@"; }
+P1() { local sql="$1"; shift; printf '%s' "$sql" | psql "$DSN" -v ON_ERROR_STOP=1 -tAqX "$@"; }
+# For DDL blocks that carry no variables and must not be reparsed.
+PRAW() { psql "$DSN" -v ON_ERROR_STOP=1 -q; }
+
+# A Postgres role name we are willing to create. Deliberately strict: this value
+# reaches DDL, where identifiers cannot be parameterised.
+valid_name() { [[ "${1:-}" =~ ^[a-z][a-z0-9_-]{1,62}$ ]]; }
+
+require_team_mode() {
+  local has
+  has="$(P1 "SELECT count(*) FROM pg_proc WHERE proname='lac_may';")"
+  [ "$has" = "0" ] && {
+    echo "✗ team mode is not enabled on this database." >&2
+    echo "  Apply it first:  psql \"\$LAC_ADMIN_DSN\" -f $REPO/schema/team-mode.sql" >&2
+    exit 3; }
+}
+
+gen_pw() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 28; }
+
+# host:port/db for the DSN we hand a new member.
+#
+# Parsed from the ADMIN DSN rather than asked of the server: inet_server_addr()
+# returns an inet with a netmask ("::1/128"), which produces a URL that does not
+# parse. The admin's own connection string is the address that demonstrably
+# reaches this database, so reuse it and just swap the credentials.
+conn_target() {
+  local rest hostport db
+  rest="${DSN#*://}"          # strip scheme
+  rest="${rest#*@}"           # strip user:pw@ if present
+  hostport="${rest%%/*}"      # up to the database
+  db="${rest#*/}"; db="${db%%\?*}"   # database, minus any ?params
+  [ -z "$hostport" ] || [ "$hostport" = "$rest" ] && [ -z "${hostport//[!:]/}" ] && hostport="${hostport:-localhost}"
+  case "$hostport" in
+    *:*) : ;;                                   # host:port already
+    "")  hostport="localhost:5432" ;;
+    *)   hostport="$hostport:5432" ;;
+  esac
+  [ -z "$db" ] && db="$(P1 'SELECT current_database();')"
+  printf '%s/%s' "$hostport" "$db"
+}
+
+# Warn when the address we are about to hand out only works on this machine.
+target_is_local() {
+  case "$1" in
+    localhost:*|127.0.0.1:*|::1:*|"[::1]":*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+CMD="${1:-}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  adduser)
+    NAME="${1:-}"; shift 2>/dev/null || true
+    PERMS=""; ROLE="worker"; OWNER=""; PW=""; IS_ADMIN=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --perms)    PERMS="${2:-}"; shift 2;;
+        --role)     ROLE="${2:-}";  shift 2;;
+        --owner)    OWNER="${2:-}"; shift 2;;
+        --password) PW="${2:-}";    shift 2;;
+        --admin)    IS_ADMIN=1;     shift;;
+        *) echo "unknown flag: $1" >&2; exit 1;;
+      esac
+    done
+    valid_name "${NAME:-}" || { echo "✗ name must be lowercase letters, digits, - or _ (got: '${NAME:-}')" >&2; exit 1; }
+    require_team_mode
+    [ -z "$OWNER" ] && OWNER="$NAME"
+    [ -z "$PW" ] && PW="$(gen_pw)"
+
+    # Role + membership. format(%I/%L) quotes the identifier and literal safely.
+    PRAW <<SQL
+DO \$do\$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${NAME}') THEN
+    EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', '${NAME}', \$pw\$${PW}\$pw\$);
+  ELSE
+    EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', '${NAME}', \$pw\$${PW}\$pw\$);
+  END IF;
+  EXECUTE format('GRANT lac_member TO %I', '${NAME}');
+  IF ${IS_ADMIN} = 1 THEN
+    EXECUTE format('GRANT lac_admin TO %I', '${NAME}');
+  END IF;
+END
+\$do\$;
+SQL
+    [ $? -ne 0 ] && { echo "✗ could not create the role" >&2; exit 1; }
+
+    # Registry row. The agent_name MUST equal the role name — that equality is
+    # what every RLS policy keys on.
+    P1 "INSERT INTO lac_agents(agent_name,owner_user,role,permissions,status)
+           VALUES (:'n', :'o', :'r',
+                   (SELECT COALESCE(array_agg(btrim(t)),'{}')
+                      FROM unnest(string_to_array(:'p', ',')) AS t WHERE btrim(t) <> ''),
+                   'active')
+           ON CONFLICT (agent_name) DO UPDATE SET
+             owner_user=excluded.owner_user, role=excluded.role,
+             permissions=excluded.permissions, status='active'
+           RETURNING agent_name;" \
+        -v n="$NAME" -v o="$OWNER" -v r="$ROLE" -v p="$PERMS" >/dev/null || exit 1
+
+    TARGET="$(conn_target)"
+    cat <<EOF
+
+  ✓ added '$NAME'  (role=$ROLE, lanes=${PERMS:-none}$([ "$IS_ADMIN" = 1 ] && echo ", ADMIN"))
+
+  Hand them this, over something private — it is a live credential:
+
+    export LAC_DSN='postgres://$NAME:$PW@$TARGET'
+    export LAC_NAME='$NAME'
+
+  Then they run:  csend "#general" "hello"   ·   ctask list
+
+EOF
+    if target_is_local "${TARGET%%/*}"; then
+      cat <<'EOF'
+  ! That address is loopback-only, so it will not work from anyone else's
+    machine. For a real team see docs/TEAM.md (networked deploy + TLS), then
+    re-run adduser once LAC_ADMIN_DSN points at the reachable host.
+
+EOF
+    fi
+    [ -z "$PERMS" ] && [ "$IS_ADMIN" = 0 ] && cat <<'EOF'
+  ! They have NO lanes yet, so they can read and raise work but cannot claim any.
+    Grant some:  lac-admin perms <name> research,docs
+
+EOF
+    ;;
+
+  list)
+    require_team_mode
+    P "SELECT a.agent_name AS member,
+                 a.owner_user AS owner,
+                 a.role,
+                 array_to_string(a.permissions,',')::text AS lanes,
+                 a.status,
+                 CASE WHEN pg_has_role(a.agent_name,'lac_admin','member') THEN 'yes' ELSE '' END AS admin,
+                 to_char(a.last_seen,'MM-DD HH24:MI') AS last_seen
+            FROM lac_agents a
+           WHERE EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = a.agent_name)
+           ORDER BY a.status, a.agent_name;"
+    ;;
+
+  revoke)
+    NAME="${1:-}"
+    valid_name "${NAME:-}" || { echo 'usage: lac-admin revoke <name>' >&2; exit 1; }
+    require_team_mode
+    EXISTS="$(P1 "SELECT 1 FROM pg_roles WHERE rolname = :'n';" -v n="$NAME")"
+    [ -z "$EXISTS" ] && { echo "✗ no such member: $NAME" >&2; exit 1; }
+    # NOLOGIN kills new connections; terminating backends kills current ones.
+    # Without the second step a revoked member keeps working until they exit.
+    PRAW <<SQL
+DO \$do\$
+BEGIN
+  EXECUTE format('ALTER ROLE %I NOLOGIN', '${NAME}');
+  IF pg_has_role('${NAME}', 'lac_member', 'member') THEN
+    EXECUTE format('REVOKE lac_member FROM %I', '${NAME}');
+  END IF;
+  IF pg_has_role('${NAME}', 'lac_admin', 'member') THEN
+    EXECUTE format('REVOKE lac_admin FROM %I', '${NAME}');
+  END IF;
+END
+\$do\$;
+SQL
+    P1 "UPDATE lac_agents SET status='revoked' WHERE agent_name=:'n' RETURNING agent_name;" -v n="$NAME" >/dev/null
+    # NOLOGIN only stops NEW connections. Without this, a revoked member keeps
+    # working on their existing session until they happen to disconnect — which
+    # is the whole reason someone runs `revoke` in a hurry.
+    KILLED="$(P1 "SELECT count(*) FROM (
+                    SELECT pg_terminate_backend(pid)
+                      FROM pg_stat_activity
+                     WHERE usename = :'n' AND pid <> pg_backend_pid()
+                  ) t;" -v n="$NAME")"
+    echo "✓ revoked $NAME — login disabled, membership removed, ${KILLED:-0} live session(s) terminated"
+    echo "  Their history stays in the bus and the audit log. To re-admit: lac-admin restore $NAME"
+    ;;
+
+  restore)
+    NAME="${1:-}"
+    valid_name "${NAME:-}" || { echo 'usage: lac-admin restore <name>' >&2; exit 1; }
+    require_team_mode
+    PW="$(gen_pw)"
+    PRAW <<SQL
+DO \$do\$
+BEGIN
+  EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', '${NAME}', \$pw\$${PW}\$pw\$);
+  EXECUTE format('GRANT lac_member TO %I', '${NAME}');
+END
+\$do\$;
+SQL
+    P1 "UPDATE lac_agents SET status='active' WHERE agent_name=:'n' RETURNING agent_name;" -v n="$NAME" >/dev/null
+    echo "✓ restored $NAME with a NEW password:"
+    echo "    export LAC_DSN='postgres://$NAME:$PW@$(conn_target)'"
+    ;;
+
+  perms)
+    NAME="${1:-}"; PERMS="${2:-}"
+    [ -z "$NAME" ] && { echo 'usage: lac-admin perms <name> <csv>   (use "*" for all lanes)' >&2; exit 1; }
+    require_team_mode
+    OUT="$(P1 "UPDATE lac_agents SET permissions =
+                    (SELECT COALESCE(array_agg(btrim(t)),'{}')
+                       FROM unnest(string_to_array(:'p', ',')) AS t WHERE btrim(t) <> '')
+                  WHERE agent_name = :'n' RETURNING array_to_string(permissions,',');" \
+                 -v n="$NAME" -v p="$PERMS")"
+    [ -z "$OUT" ] && { echo "✗ no such member: $NAME" >&2; exit 1; }
+    echo "✓ $NAME may now act on: ${OUT:-（none）}"
+    ;;
+
+  audit)
+    require_team_mode
+    NAME="${1:-}"; LIMIT="${2:-40}"
+    [[ "$LIMIT" =~ ^[0-9]+$ ]] || LIMIT=40
+    P "SELECT to_char(at,'MM-DD HH24:MI:SS') AS at, actor, action,
+                 table_name || '#' || COALESCE(row_id,'?') AS target,
+                 COALESCE(after->>'state', '') AS state,
+                 left(COALESCE(after->>'title',''),40) AS title
+            FROM lac_audit
+           WHERE (:'n' = '' OR actor = :'n')
+           ORDER BY id DESC LIMIT :lim;" -v n="$NAME" -v lim="$LIMIT"
+    ;;
+
+  check)
+    require_team_mode
+    echo
+    echo "  TEAM MODE SELF-CHECK"
+    P "SELECT
+        (SELECT count(*) FROM pg_roles WHERE rolname IN ('lac_member','lac_admin')) AS group_roles,
+        (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('lac_tasks','lac_agents') AND rowsecurity) AS rls_tables,
+        (SELECT count(*) FROM pg_policies WHERE schemaname='public') AS policies,
+        (SELECT count(*) FROM pg_trigger WHERE tgname LIKE '%_identity') AS identity_triggers,
+        (SELECT count(*) FROM pg_trigger WHERE tgname='lac_tasks_audit') AS audit_trigger,
+        (SELECT count(*) FROM lac_agents a JOIN pg_roles r ON r.rolname=a.agent_name) AS members;"
+    echo "  Expect: group_roles=2  rls_tables=2  policies>=5  identity_triggers=4  audit_trigger=1"
+    echo
+    ;;
+
+  *)
+    sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+    ;;
+esac

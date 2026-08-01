@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# lac-merge — reconcile two versions that genuinely diverged.
+#
+#   lac merge <ours> <theirs> [--path p] [--base h] [--source who] [--dry-run]
+#   lac merge --line-a main --line-b enterprise <path>
+#   lac merge pending                what has diverged and can be reconciled
+#   lac merge log                    every merge attempted, including failures
+#
+# Path locks mean two workers on one board cannot both hold a file, so a stale
+# base there is not a collision. This is for the case no lock could prevent: two
+# federated peers, work done offline, or a product line that diverged and now
+# wants to converge. Both sides really did edit from a common base.
+#
+# The merge ALGORITHM was never what was wrong with git, so this does not
+# reimplement it — `git merge-file` is used when present, `diff3 -m` otherwise.
+# Writing a worse diff3 to avoid the dependency would be pride, not engineering.
+#
+# A conflicted merge produces NO document. Storing a file full of <<<<<<< markers
+# as though it were a version is how conflict markers end up shipped.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_merges');" 2>/dev/null)" ] || {
+  echo "✗ merge is not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/019_merge.sql" >&2; exit 3; }
+
+case "${1:-}" in
+  pending)
+    sq "SELECT line_a, line_b, path, left(ours,12) AS ours, left(theirs,12) AS theirs,
+               COALESCE(left(base,12),'— none —') AS common_base
+          FROM lac_v_mergeable ORDER BY path LIMIT 60;"
+    # No recorded ancestor is a real answer, not a failure: it means merging
+    # them would be a guess, and saying so beats producing a plausible file.
+    echo "  paths with no common base cannot be three-way merged — they share no"
+    echo "  recorded history. Pick one, or record the derivation that links them."
+    echo
+    exit 0 ;;
+  log)
+    sq "SELECT id, COALESCE(path,'—') AS path, ours, theirs, base, result,
+               outcome, conflicts, tool, by_whom
+          FROM lac_v_merges ORDER BY at DESC LIMIT 40;"
+    exit 0 ;;
+esac
+
+OURS=""; THEIRS=""; PATHNAME=""; BASE=""; SRC=""; DRY=0; LA=""; LB=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --path)    PATHNAME="${2:-}"; shift 2 ;;
+    --base)    BASE="${2:-}"; shift 2 ;;
+    --source)  SRC="${2:-}"; shift 2 ;;
+    --line-a)  LA="${2:-}"; shift 2 ;;
+    --line-b)  LB="${2:-}"; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    *) if [ -z "$OURS" ] && [ -z "$LA" ]; then OURS="$1"
+       elif [ -z "$THEIRS" ] && [ -z "$LA" ]; then THEIRS="$1"
+       elif [ -z "$PATHNAME" ]; then PATHNAME="$1"; fi; shift ;;
+  esac
+done
+
+# Two lines and a path is the common case, so resolve the hashes rather than
+# making someone look them up.
+if [ -n "$LA" ] && [ -n "$LB" ]; then
+  [ -z "$PATHNAME" ] && { echo 'usage: lac merge --line-a A --line-b B <path>' >&2; exit 1; }
+  OURS="$(sq1 "SELECT d.doc_hash FROM lac_line_docs d JOIN lac_lines l ON l.id=d.line_id
+                WHERE l.name = :'l' AND d.path = :'p';" -v l="$LA" -v p="$PATHNAME")"
+  THEIRS="$(sq1 "SELECT d.doc_hash FROM lac_line_docs d JOIN lac_lines l ON l.id=d.line_id
+                  WHERE l.name = :'l' AND d.path = :'p';" -v l="$LB" -v p="$PATHNAME")"
+  [ -z "${OURS:-}" ] || [ -z "${THEIRS:-}" ] && {
+    echo "✗ both lines must hold $PATHNAME" >&2; exit 1; }
+fi
+
+[ -z "$OURS" ] || [ -z "$THEIRS" ] && {
+  echo 'usage: lac merge <ours> <theirs> [--path p] [--base h]' >&2
+  echo '       lac merge --line-a A --line-b B <path>' >&2
+  echo '       lac merge pending | log' >&2; exit 1; }
+
+resolve() { sq1 "SELECT hash FROM lac_docs WHERE hash LIKE :'h' || '%' LIMIT 1;" -v h="$1"; }
+OURS="$(resolve "$OURS")";   [ -z "${OURS:-}" ]   && { echo "✗ no such version (ours)" >&2; exit 1; }
+THEIRS="$(resolve "$THEIRS")"; [ -z "${THEIRS:-}" ] && { echo "✗ no such version (theirs)" >&2; exit 1; }
+[ "$OURS" = "$THEIRS" ] && { echo "  identical — nothing to merge"; exit 0; }
+
+if [ -n "$BASE" ]; then BASE="$(resolve "$BASE")"
+else BASE="$(sq1 "SELECT lac_doc_base(:'a', :'b');" -v a="$OURS" -v b="$THEIRS")"; fi
+
+# ── no common ancestor ───────────────────────────────────────────────────────
+if [ -z "${BASE:-}" ]; then
+  echo "✗ these two share no recorded history — a three-way merge would be a guess." >&2
+  echo "  Either pick one, or supply the ancestor with --base <hash>." >&2
+  [ "$DRY" = 1 ] || sq1 "INSERT INTO lac_merges (path, ours, theirs, outcome, by_whom, note)
+       VALUES (NULLIF(:'p',''), :'a', :'b', 'unrelated', :'w', 'no common ancestor');" \
+      -v p="$PATHNAME" -v a="$OURS" -v b="$THEIRS" -v w="${LAC_NAME:-?}" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+# ── the merge itself ─────────────────────────────────────────────────────────
+D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
+DOC="$REPO/bin/lac-doc"
+"$DOC" get "$OURS"   > "$D/ours"   2>/dev/null || { echo "✗ cannot read ours" >&2; exit 1; }
+"$DOC" get "$THEIRS" > "$D/theirs" 2>/dev/null || { echo "✗ cannot read theirs" >&2; exit 1; }
+"$DOC" get "$BASE"   > "$D/base"   2>/dev/null || { echo "✗ cannot read the base" >&2; exit 1; }
+
+cp "$D/ours" "$D/merged"
+if command -v git >/dev/null 2>&1; then
+  TOOL="git merge-file"
+  # -L labels appear in the conflict markers, so a human reading them can tell
+  # which side is which rather than guessing from position.
+  git merge-file -L ours -L base -L theirs "$D/merged" "$D/base" "$D/theirs" >/dev/null 2>&1
+  RC=$?
+elif command -v diff3 >/dev/null 2>&1; then
+  TOOL="diff3 -m"
+  diff3 -m -L ours -L base -L theirs "$D/ours" "$D/base" "$D/theirs" > "$D/merged" 2>/dev/null
+  RC=$?
+else
+  echo "✗ neither git nor diff3 is available to merge with" >&2; exit 3
+fi
+
+# Both tools report the number of unresolved hunks as the exit status.
+CONFLICTS=0
+[ "$RC" -gt 0 ] && CONFLICTS="$RC"
+
+if [ "$CONFLICTS" -gt 0 ]; then
+  printf '✗ %s conflict(s) — not resolved automatically\n' "$CONFLICTS" >&2
+  echo "  base:   ${BASE:0:12}" >&2
+  echo "  ours:   ${OURS:0:12}" >&2
+  echo "  theirs: ${THEIRS:0:12}" >&2
+  if [ "$DRY" != 1 ]; then
+    OUTF="${LAC_MERGE_OUT:-$PWD/$(basename "${PATHNAME:-merged}").conflicted}"
+    cp "$D/merged" "$OUTF" 2>/dev/null && echo "  written with markers for a human: $OUTF" >&2
+    # No document is created. A conflicted file is not a version.
+    sq1 "INSERT INTO lac_merges (path, ours, theirs, base, outcome, conflicts, tool, by_whom)
+         VALUES (NULLIF(:'p',''), :'a', :'b', :'g', 'conflicted', :'c'::int, :'t', :'w');" \
+        -v p="$PATHNAME" -v a="$OURS" -v b="$THEIRS" -v g="$BASE" -v c="$CONFLICTS" \
+        -v t="$TOOL" -v w="${LAC_NAME:-?}" >/dev/null 2>&1 || true
+  fi
+  exit 1
+fi
+
+if [ "$DRY" = 1 ]; then
+  echo "  clean merge (base ${BASE:0:12}) — would produce:"
+  diff -u "$D/ours" "$D/merged" | head -40
+  exit 0
+fi
+
+lac_need_name || exit 3
+# The merged content becomes an ordinary document, so everything downstream —
+# search, facets, diff, changesets — works on it with no special case.
+[ -n "$PATHNAME" ] && cp "$D/merged" "$D/$(basename "$PATHNAME")" && MFILE="$D/$(basename "$PATHNAME")" || MFILE="$D/merged"
+# The identity is COMPUTED, not looked up. Content addressing means a repeated
+# merge produces bytes that already exist, so `doc add` inserts nothing — and
+# reading back "the most recently added document" then returns something
+# unrelated. That bug shipped for exactly one test run and recorded another
+# file's hash as this merge's result.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum  >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  else echo "✗ neither sha256sum nor shasum is available" >&2; return 3; fi
+}
+NEW="$(sha256_of "$MFILE")" || exit 3
+"$DOC" add "$MFILE" --source "${SRC:-${LAC_NAME}}" >/dev/null 2>&1 || {
+  echo "✗ could not store the merged version" >&2; exit 1; }
+# Belt and braces: if the document is not there after adding, something is wrong
+# and recording a merge that points at nothing is worse than failing.
+[ -n "$(sq1 "SELECT 1 FROM lac_docs WHERE hash = :'h';" -v h="$NEW")" ] || {
+  echo "✗ the merged version was not stored (hash $NEW)" >&2; exit 1; }
+
+# TWO parents is what makes this row a merge, exactly as in any DAG.
+sq1 "INSERT INTO lac_doc_parents (child_hash, parent_hash, path, relation, by_whom)
+     VALUES (:'n', :'a', NULLIF(:'p',''), 'merged', :'w'),
+            (:'n', :'b', NULLIF(:'p',''), 'merged', :'w')
+     ON CONFLICT DO NOTHING;" \
+    -v n="$NEW" -v a="$OURS" -v b="$THEIRS" -v p="$PATHNAME" -v w="$LAC_NAME" >/dev/null || true
+sq1 "INSERT INTO lac_merges (path, ours, theirs, base, result, outcome, tool, by_whom)
+     VALUES (NULLIF(:'p',''), :'a', :'b', :'g', :'n', 'clean', :'t', :'w');" \
+    -v p="$PATHNAME" -v a="$OURS" -v b="$THEIRS" -v g="$BASE" -v n="$NEW" \
+    -v t="$TOOL" -v w="$LAC_NAME" >/dev/null || true
+
+printf '✓ merged cleanly with %s\n' "$TOOL"
+printf '  base %s + ours %s + theirs %s → %s\n' "${BASE:0:12}" "${OURS:0:12}" "${THEIRS:0:12}" "${NEW:0:12}"
+echo "  it has two parents, so the history knows this was a merge"
+[ -n "$PATHNAME" ] && echo "  land it:  lac change new \"merge $PATHNAME\" --line <line> && lac change stage <id> $PATHNAME $NEW"
+exit 0

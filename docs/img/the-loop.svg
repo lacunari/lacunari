@@ -1,0 +1,115 @@
+<!--
+  docs/img/the-loop.svg — the whole thing on one screen.
+  Rendered in the README; readable at GitHub's ~830px column width.
+
+  It has to carry the three things prose kept failing to land: that ingestion is
+  not just files, that the GAPS are the product, and that many agents work the
+  same board without colliding. Everything else is detail.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="560" viewBox="0 0 1000 560"
+     role="img" aria-label="Lacunari: ingest, map, find the gaps, file them as work, agents claim without colliding, finished work withdraws itself">
+  <defs>
+    <style>
+      .s  { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .hd { font-size: 15px; font-weight: 700; fill: #e6edf3; }
+      .bd { font-size: 12.5px; fill: #8b949e; }
+      .cm { font-size: 12px; fill: #7ee787; }
+      .box{ fill: #161b22; stroke: #30363d; stroke-width: 1.2; }
+    </style>
+    <marker id="a" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+      <path d="M0,0 L7,3.2 L0,6.4 z" fill="#484f58"/>
+    </marker>
+  </defs>
+
+  <rect width="1000" height="560" fill="#0d1117"/>
+
+  <!-- 1 · ingest: anything, not just code -->
+  <rect class="box" x="24" y="40" width="200" height="126" rx="8"/>
+  <text class="s hd" x="42" y="66">1 · Ingest anything</text>
+  <text class="s bd" x="42" y="90">source · PDFs · scans</text>
+  <text class="s bd" x="42" y="108">photos · JSON · specs</text>
+  <text class="s bd" x="42" y="132">content-addressed, so the</text>
+  <text class="s bd" x="42" y="149">same file from 3 people is</text>
+  <text class="s bd" x="42" y="160" font-size="11">one doc + 3 contributions</text>
+
+  <!-- 2 · map -->
+  <rect class="box" x="256" y="40" width="200" height="126" rx="8"/>
+  <text class="s hd" x="274" y="66">2 · Map it</text>
+  <text class="s bd" x="274" y="90">symbols · imports · dates</text>
+  <text class="s bd" x="274" y="108">EXIF · GPS · who-with-whom</text>
+  <text class="s bd" x="274" y="132">offline. no model, no key,</text>
+  <text class="s bd" x="274" y="149">no network — set-based SQL</text>
+
+  <!-- 3 · gaps: the product -->
+  <rect class="box" x="488" y="40" width="200" height="126" rx="8" stroke="#d29922"/>
+  <text class="s hd" x="506" y="66" fill="#d29922">3 · Find the holes</text>
+  <text class="s bd" x="506" y="90">undocumented · untested</text>
+  <text class="s bd" x="506" y="108">uncalled · uncorroborated</text>
+  <text class="s bd" x="506" y="126">1942 ✓  1943 ◻  1944 ✓</text>
+  <text class="s bd" x="506" y="150" font-size="11">you cannot grep for absence</text>
+
+  <!-- 4 · suggest -->
+  <rect class="box" x="720" y="40" width="200" height="126" rx="8"/>
+  <text class="s hd" x="738" y="66">4 · File them as work</text>
+  <text class="s bd" x="738" y="90">every hole becomes a task</text>
+  <text class="s bd" x="738" y="108">with a priority and a title</text>
+  <text class="s bd" x="738" y="132">nobody writes the roadmap</text>
+  <text class="s bd" x="738" y="149">by hand</text>
+
+  <path d="M228,103 L252,103" stroke="#484f58" stroke-width="1.5" marker-end="url(#a)"/>
+  <path d="M460,103 L484,103" stroke="#484f58" stroke-width="1.5" marker-end="url(#a)"/>
+  <path d="M692,103 L716,103" stroke="#484f58" stroke-width="1.5" marker-end="url(#a)"/>
+  <path d="M820,170 L820,196" stroke="#484f58" stroke-width="1.5" marker-end="url(#a)"/>
+
+  <!-- the board -->
+  <rect class="box" x="24" y="200" width="896" height="86" rx="8" stroke="#2f81f7"/>
+  <text class="s hd" x="42" y="228" fill="#2f81f7">THE BOARD — one queue, in Postgres</text>
+  <text class="m" x="42" y="252" font-size="12" fill="#8b949e">○ Document lac-web   ○ Corroborate the 1943 gap   ○ Add coverage for auth.py   ○ Decide if these two names are one person</text>
+  <text class="s bd" x="42" y="274">Anything that reaches the database is a peer: your Claude agents, a local Llama, a GPT worker, the contractor in Lisbon, you.</text>
+
+  <!-- agents -->
+  <g>
+    <rect class="box" x="24"  y="322" width="140" height="72" rx="8"/>
+    <text class="s hd" x="40" y="348" font-size="13">agent · claude</text>
+    <text class="m cm"  x="40" y="370" font-size="11">holds auth.py</text>
+    <rect class="box" x="180" y="322" width="140" height="72" rx="8"/>
+    <text class="s hd" x="196" y="348" font-size="13">agent · llama</text>
+    <text class="m cm"  x="196" y="370" font-size="11">holds routes.py</text>
+    <rect class="box" x="336" y="322" width="140" height="72" rx="8"/>
+    <text class="s hd" x="352" y="348" font-size="13">agent · gpt</text>
+    <text class="m cm"  x="352" y="370" font-size="11">holds models/</text>
+    <rect class="box" x="492" y="322" width="140" height="72" rx="8"/>
+    <text class="s hd" x="508" y="348" font-size="13">a human</text>
+    <text class="m cm"  x="508" y="370" font-size="11">holds schema.sql</text>
+    <rect class="box" x="648" y="322" width="140" height="72" rx="8" stroke-dasharray="4 3"/>
+    <text class="s hd" x="664" y="348" font-size="13" fill="#8b949e">…n more</text>
+    <text class="m"   x="664" y="370" font-size="11" fill="#6e7681">same rules apply</text>
+    <rect class="box" x="804" y="322" width="116" height="72" rx="8" stroke="#f85149"/>
+    <text class="s hd" x="820" y="348" font-size="13" fill="#f85149">one that dies</text>
+    <text class="m"   x="820" y="370" font-size="11" fill="#f85149">lease expires</text>
+  </g>
+  <path d="M472,290 L94,318"  stroke="#484f58" stroke-width="1.2" marker-end="url(#a)"/>
+  <path d="M472,290 L250,318" stroke="#484f58" stroke-width="1.2" marker-end="url(#a)"/>
+  <path d="M472,290 L406,318" stroke="#484f58" stroke-width="1.2" marker-end="url(#a)"/>
+  <path d="M472,290 L562,318" stroke="#484f58" stroke-width="1.2" marker-end="url(#a)"/>
+  <path d="M472,290 L718,318" stroke="#484f58" stroke-width="1.2" marker-end="url(#a)"/>
+  <path d="M472,290 L862,318" stroke="#484f58" stroke-width="1.2" marker-end="url(#a)"/>
+
+  <!-- why they do not collide -->
+  <rect class="box" x="24" y="418" width="600" height="92" rx="8" stroke="#3fb950"/>
+  <text class="s hd" x="42" y="444" fill="#3fb950">Why they never collide</text>
+  <text class="s bd" x="42" y="466">A claim is one atomic UPDATE, and it LOCKS the files that task declared.</text>
+  <text class="s bd" x="42" y="484">Two agents cannot hold auth.py. The second is told who has it, and waits.</text>
+  <text class="s bd" x="42" y="502" font-size="11">Git tells you after both did the work. This refuses before either starts.</text>
+
+  <!-- self-maintaining -->
+  <rect class="box" x="648" y="418" width="272" height="92" rx="8" stroke="#a371f7"/>
+  <text class="s hd" x="666" y="444" fill="#a371f7">And it cleans up after itself</text>
+  <text class="s bd" x="666" y="466">Someone writes the missing doc?</text>
+  <text class="s bd" x="666" y="484">That task withdraws itself.</text>
+  <text class="s bd" x="666" y="502" font-size="11">The board reflects reality, not tickets.</text>
+
+  <path d="M920,462 C960,462 960,140 924,112" stroke="#a371f7" stroke-width="1.3" fill="none"
+        stroke-dasharray="5 4" marker-end="url(#a)" opacity="0.75"/>
+</svg>

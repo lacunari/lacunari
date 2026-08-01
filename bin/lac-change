@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# lac-change — a unit of change: N files that land together or not at all.
+#
+#   lac change new "<title>" --line <line> [--task <id>] [--review]
+#   lac change stage <id> <path> <hash>     stage one file
+#   lac change stage <id> --from-task <t>   stage every path that task declared
+#   lac change show <id>                    what it would do
+#   lac change approve <id>                 review sign-off
+#   lac change land <id>                    all paths, one transaction
+#   lac change list | abandon <id>
+#
+# Strip the merge machinery off a git branch and the useful part is left: a unit
+# of change. `lac line set` moves one path, so a feature touching five files
+# could half-land — five decisions where there should be one.
+#
+# Staging records what the line held at that moment, so landing is a
+# compare-and-swap: if anything moved under you the WHOLE changeset is refused
+# rather than half-applying. That recorded base is also a real common ancestor,
+# which is what a three-way merge needs.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_changes');" 2>/dev/null)" ] || {
+  echo "✗ changesets are not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f $REPO/schema/018_changes.sql" >&2; exit 3; }
+
+CMD="${1:-list}"; shift 2>/dev/null || true
+
+case "$CMD" in
+
+new)
+  TITLE="${1:-}"; shift 2>/dev/null || true
+  [ -z "$TITLE" ] && { echo 'usage: lac change new "<title>" --line <line> [--task <id>] [--review]' >&2; exit 1; }
+  lac_need_name || exit 3
+  LINE=""; TASK=""; REVIEW=false; NOTE=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --line)   LINE="${2:-}"; shift 2 ;;
+      --task)   TASK="${2:-}"; shift 2 ;;
+      --note)   NOTE="${2:-}"; shift 2 ;;
+      --review) REVIEW=true; shift ;;
+      *) shift ;;
+    esac
+  done
+  [ -z "$LINE" ] && { echo "✗ --line is required (which product line does this land on?)" >&2; exit 1; }
+  ID="$(sq1 "INSERT INTO lac_changes (title, line_id, task_id, needs_review, author, note)
+             SELECT :'t', l.id, NULLIF(:'k','')::int, $REVIEW, :'w', NULLIF(:'n','')
+               FROM lac_lines l WHERE l.name = :'l'
+             RETURNING id;" -v t="$TITLE" -v l="$LINE" -v k="$TASK" -v w="$LAC_NAME" -v n="$NOTE")" || exit 1
+  [ -z "${ID:-}" ] && { echo "✗ no line named \"$LINE\"" >&2; exit 1; }
+  printf '  change #%s on %s\n' "$ID" "$LINE"
+  echo "  stage files:  lac change stage $ID <path> <hash>"
+  exit 0 ;;
+
+stage)
+  ID="${1:-}"; shift 2>/dev/null || true
+  case "${ID:-}" in ''|*[!0-9]*) echo 'usage: lac change stage <id> <path> <hash> | --from-task <t>' >&2; exit 1 ;; esac
+  lac_need_name || exit 3
+  FROMTASK=""
+  case "${1:-}" in --from-task) FROMTASK="${2:-}"; shift 2 ;; esac
+
+  if [ -n "$FROMTASK" ]; then
+    # The task already declared what it will touch and the claim locked it, so
+    # the changeset can be assembled from that rather than retyped.
+    N="$(sq1 "WITH ins AS (
+                INSERT INTO lac_change_paths (change_id, path, doc_hash, base_hash, staged_by)
+                SELECT :'c'::int, tp.path, cur.doc_hash, cur.doc_hash, :'w'
+                  FROM lac_task_paths tp
+                  JOIN lac_changes c ON c.id = :'c'::int
+                  LEFT JOIN lac_line_docs cur ON cur.line_id = c.line_id AND cur.path = tp.path
+                 WHERE tp.task_id = :'t'::int AND cur.doc_hash IS NOT NULL
+                ON CONFLICT (change_id, path) DO NOTHING
+                RETURNING 1)
+              SELECT count(*) FROM ins;" -v c="$ID" -v t="$FROMTASK" -v w="$LAC_NAME")" || exit 1
+    printf '  staged %s path(s) from task #%s at their current versions\n' "${N:-0}" "$FROMTASK"
+    echo "  now point them at new versions:  lac change stage $ID <path> <hash>"
+    exit 0
+  fi
+
+  P="${1:-}"; H="${2:-}"
+  [ -z "$P" ] || [ -z "$H" ] && { echo 'usage: lac change stage <id> <path> <hash>' >&2; exit 1; }
+  FULL="$(sq1 "SELECT hash FROM lac_docs WHERE hash LIKE :'h' || '%' LIMIT 1;" -v h="$H")"
+  [ -z "${FULL:-}" ] && { echo "✗ no document matching $H" >&2; exit 1; }
+  # base_hash is whatever the line holds NOW. That is the compare-and-swap
+  # anchor and the common ancestor, from one column.
+  sq1 "INSERT INTO lac_change_paths (change_id, path, doc_hash, base_hash, staged_by)
+       SELECT :'c'::int, :'p', :'h',
+              (SELECT ld.doc_hash FROM lac_line_docs ld
+                 JOIN lac_changes c ON c.id = :'c'::int
+                WHERE ld.line_id = c.line_id AND ld.path = :'p'),
+              :'w'
+       ON CONFLICT (change_id, path) DO UPDATE
+         SET doc_hash = excluded.doc_hash, base_hash = excluded.base_hash,
+             at = now(), staged_by = excluded.staged_by;" \
+      -v c="$ID" -v p="$P" -v h="$FULL" -v w="$LAC_NAME" >/dev/null || exit 1
+  printf '  #%s stages %s → %s\n' "$ID" "$P" "${FULL:0:12}"
+  exit 0 ;;
+
+show)
+  ID="${1:-}"; case "${ID:-}" in ''|*[!0-9]*) echo 'usage: lac change show <id>' >&2; exit 1 ;; esac
+  sq "SELECT id, title, line, state, author, files, stale,
+             needs_review, COALESCE(approved_by,'—') AS approved_by, landable
+        FROM lac_v_changes WHERE id = :'i'::int;" -v i="$ID" -x
+  echo "── staged ──────────────────────────────────────────────────"
+  sq "SELECT path, status, based_on, staged, COALESCE(line_now,'—') AS line_now
+        FROM lac_v_change_paths WHERE change_id = :'i'::int ORDER BY path;" -v i="$ID"
+  # A foreign lock and a stale base are different problems with different
+  # fixes, so they are reported separately rather than as "cannot land".
+  if [ -n "$(sq1 "SELECT to_regprocedure('lac_change_lock_conflicts(integer)');" 2>/dev/null)" ]; then
+    LK="$(sq1 "SELECT string_agg(path || ' → #' || holder_task || ' (' || holder || ')', ', ')
+                 FROM lac_change_lock_conflicts(:'i'::int);" -v i="$ID")"
+    [ -n "${LK:-}" ] && printf '  \033[33m! held by someone else: %s\033[0m\n' "$LK"
+  fi
+  S="$(sq1 "SELECT count(*) FROM lac_v_change_paths
+             WHERE change_id = :'i'::int AND status = 'base_moved';" -v i="$ID")"
+  if [ "${S:-0}" -gt 0 ]; then
+    printf '  \033[33m! %s path(s) moved under this change — re-stage them\033[0m\n' "$S"
+    echo "  see what moved:  lac doc diff <based_on> <line_now>"
+  fi
+  echo
+  exit 0 ;;
+
+approve)
+  ID="${1:-}"; case "${ID:-}" in ''|*[!0-9]*) echo 'usage: lac change approve <id>' >&2; exit 1 ;; esac
+  lac_need_name || exit 3
+  # Approving your own change is legal and often correct for a solo operator,
+  # but it should be visible rather than indistinguishable from a second pair of
+  # eyes — so the author is recorded either way and the board shows both names.
+  OUT="$(sq1 "UPDATE lac_changes SET approved_by = :'w', approved_at = now()
+               WHERE id = :'i'::int AND state = 'open' RETURNING author;" -v i="$ID" -v w="$LAC_NAME")"
+  [ -z "${OUT:-}" ] && { echo "✗ #$ID is not an open change" >&2; exit 1; }
+  printf '  #%s approved by %s' "$ID" "$LAC_NAME"
+  [ "$OUT" = "$LAC_NAME" ] && printf ' (its own author)'
+  printf '\n'
+  exit 0 ;;
+
+land)
+  ID="${1:-}"; case "${ID:-}" in ''|*[!0-9]*) echo 'usage: lac change land <id>' >&2; exit 1 ;; esac
+  lac_need_name || exit 3
+  N="$(sq1 "SELECT lac_change_land(:'i'::int, :'w');" -v i="$ID" -v w="$LAC_NAME")" || exit 1
+  printf '  #%s landed — %s file(s) moved in one transaction\n' "$ID" "${N:-0}"
+  exit 0 ;;
+
+abandon)
+  ID="${1:-}"; case "${ID:-}" in ''|*[!0-9]*) echo 'usage: lac change abandon <id>' >&2; exit 1 ;; esac
+  sq1 "UPDATE lac_changes SET state='abandoned' WHERE id = :'i'::int AND state='open';" -v i="$ID" >/dev/null
+  printf '  #%s abandoned — nothing was applied\n' "$ID"
+  exit 0 ;;
+
+list)
+  if [ "${LAC_JSON:-0}" = 1 ]; then sqj "SELECT * FROM lac_v_changes ORDER BY id DESC"; exit 0; fi
+  sq "SELECT id, left(title,30) AS change, line, state, files, stale, locked,
+             CASE WHEN needs_review AND approved_by IS NULL THEN 'needs review'
+                  WHEN approved_by IS NOT NULL THEN 'ok: ' || approved_by ELSE '' END AS review,
+             landable
+        FROM lac_v_changes ORDER BY id DESC LIMIT 40;"
+  exit 0 ;;
+
+*)
+  sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//'
+  exit 1 ;;
+esac

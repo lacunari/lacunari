@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# extractors/code — what a source file declares, imports and is written in.
+#
+#   extractors/code <file> [media-type]
+#     stdout            the source, as searchable text
+#     $LAC_META_FILE  facets, one "key<TAB>value" per line
+#
+# ⚠ Pattern-based, not a parser. It will miss symbols behind unusual syntax and
+# occasionally catch a word in a comment. That is an acceptable trade for
+# working across a dozen languages with no toolchain — but do not treat the
+# output as ground truth for anything that must be exact.
+set -u
+F="${1:-}"; [ -f "$F" ] || exit 0
+# The ORIGINAL filename, not the temp file we were handed. A document stored in
+# the library is bytes in a table; by the time it reaches an extractor the path
+# is a mktemp with no extension, and extension is the only reliable hint about
+# what many files are.
+NAME="$(basename "${LAC_ORIGINAL_NAME:-$F}")"
+META="${LAC_META_FILE:-/dev/null}"
+
+emit() { printf '%s\t%s\n' "$1" "$2" >> "$META"; }
+
+case "$NAME" in
+  *.py)   LANG=python ;;   *.sh|*.bash) LANG=bash ;;
+  *.sql)  LANG=sql ;;      *.js|*.mjs)  LANG=javascript ;;
+  *.ts)   LANG=typescript ;; *.go)      LANG=go ;;
+  *.rs)   LANG=rust ;;     *.rb)        LANG=ruby ;;
+  *.java) LANG=java ;;     *.c|*.h)     LANG=c ;;
+  *.json) LANG=json ;;     *.yml|*.yaml) LANG=yaml ;;
+  *.md)   LANG=markdown ;;  *.toml) LANG=toml ;;
+  *.conf|*.cfg|*.ini) LANG=config ;; *.txt) LANG=text ;;
+  *)      # No extension? Fall back to the shebang.
+          head -1 "$F" 2>/dev/null | grep -q '^#!.*bash' && LANG=bash || LANG=unknown ;;
+esac
+emit code.language "$LANG"
+emit code.lines "$(wc -l < "$F" | tr -d ' ')"
+
+case "$LANG" in
+  python)
+    grep -oE '^[[:space:]]*(def|class)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$F" 2>/dev/null \
+      | awk '{print $NF}' | sort -u | while read -r s; do emit code.symbol "$s"; done
+    grep -oE '^[[:space:]]*(import|from)[[:space:]]+[A-Za-z_][A-Za-z0-9_.]*' "$F" 2>/dev/null \
+      | awk '{print $2}' | sort -u | while read -r i; do emit code.import "$i"; done ;;
+  bash)
+    # `name()` and `function name` — the two shapes that actually appear.
+    grep -oE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*[[:space:]]*\(\)' "$F" 2>/dev/null \
+      | tr -d ' ()' | sort -u | while read -r s; do emit code.symbol "$s"; done
+    grep -oE '^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_-]*' "$F" 2>/dev/null \
+      | awk '{print $2}' | sort -u | while read -r s; do emit code.symbol "$s"; done
+    grep -oE '^[[:space:]]*(\.|source)[[:space:]]+[^[:space:]]+' "$F" 2>/dev/null \
+      | awk '{print $2}' | sort -u | while read -r i; do emit code.import "$i"; done ;;
+  sql)
+    grep -oiE 'CREATE[[:space:]]+(OR[[:space:]]+REPLACE[[:space:]]+)?(TABLE|VIEW|FUNCTION|INDEX|TRIGGER)[[:space:]]+(IF[[:space:]]+NOT[[:space:]]+EXISTS[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*' "$F" 2>/dev/null \
+      | awk '{print $NF}' | sort -u | while read -r s; do emit code.symbol "$s"; done
+    grep -oiE '(CREATE|ALTER)[[:space:]]+TABLE[[:space:]]+(IF[[:space:]]+NOT[[:space:]]+EXISTS[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*' "$F" 2>/dev/null \
+      | awk '{print $NF}' | sort -u | while read -r s; do emit code.table "$s"; done ;;
+  javascript|typescript)
+    grep -oE '(function[[:space:]]+|const[[:space:]]+|class[[:space:]]+)[A-Za-z_$][A-Za-z0-9_$]*' "$F" 2>/dev/null \
+      | awk '{print $NF}' | sort -u | while read -r s; do emit code.symbol "$s"; done
+    grep -oE "(from|require\()[[:space:]]*['\"][^'\"]+" "$F" 2>/dev/null \
+      | sed -E "s/.*['\"]//" | sort -u | while read -r i; do emit code.import "$i"; done ;;
+  go)
+    grep -oE '^func[[:space:]]+(\([^)]*\)[[:space:]]*)?[A-Za-z_][A-Za-z0-9_]*' "$F" 2>/dev/null \
+      | awk '{print $NF}' | sort -u | while read -r s; do emit code.symbol "$s"; done ;;
+  json)
+    command -v python3 >/dev/null 2>&1 && python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+def keys(o, prefix="", depth=0):
+    if depth > 3 or not isinstance(o, dict):
+        return
+    for k, v in o.items():
+        print("json.key\t" + (prefix + k))
+        keys(v, prefix + k + ".", depth + 1)
+keys(d)
+print("json.root_type\t" + type(d).__name__)
+' "$F" 2>/dev/null >> "$META" ;;
+esac
+
+# The source itself is the searchable text.
+head -c "${LAC_TEXT_CAP:-200000}" < "$F"
+exit 0

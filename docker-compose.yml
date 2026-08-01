@@ -1,0 +1,82 @@
+# Lacunari — a Postgres with the schema already applied, for trying this out
+# or for running a small fleet for real.
+#
+#   docker compose up -d
+#   export LAC_DSN='postgres://lac:lac@localhost:5433/lac'
+#   export LAC_NAME=me
+#   ./install.sh
+#
+# Port 5433 on purpose: 5432 is usually already taken by a local Postgres.
+#
+# The password here is `lac`, in plain text, on a port bound to localhost.
+# That is fine for a laptop and wrong for anything else — for a real deployment
+# set POSTGRES_PASSWORD from your own secret and do not publish the port.
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: lacunari-db
+    environment:
+      POSTGRES_DB: lac
+      POSTGRES_USER: lac
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lac}
+    ports:
+      - "127.0.0.1:${LAC_PORT:-5433}:5432"
+    volumes:
+      - lac-data:/var/lib/postgresql/data
+      # Applied automatically on first boot of an empty data volume.
+      - ./schema/core.sql:/docker-entrypoint-initdb.d/10-core.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lac -d lac"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # The team deployment: reachable from other machines, and TLS-only.
+  #
+  #   openssl req -new -x509 -days 825 -nodes \
+  #     -out certs/server.crt -keyout certs/server.key -subj "/CN=your-host"
+  #   chmod 600 certs/server.key && chown 999:999 certs/server.*
+  #   POSTGRES_PASSWORD=$(openssl rand -hex 24) docker compose --profile team up -d
+  #
+  # See docs/TEAM.md. Refuses to start without a password, on purpose — a
+  # database on 0.0.0.0 with a default credential is a database someone else owns.
+  db-team:
+    profiles: ["team"]
+    image: postgres:16-alpine
+    container_name: lacunari-db-team
+    environment:
+      POSTGRES_DB: lac
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD - refusing to expose a database with a default password}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/certs/server.crt
+      - -c
+      - ssl_key_file=/certs/server.key
+      # Reject non-TLS connections outright rather than merely offering TLS.
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+    ports:
+      - "${LAC_BIND:-0.0.0.0}:${LAC_PORT:-5432}:5432"
+    volumes:
+      - lac-team-data:/var/lib/postgresql/data
+      - ./schema/core.sql:/docker-entrypoint-initdb.d/10-core.sql:ro
+      - ./schema/team-mode.sql:/docker-entrypoint-initdb.d/20-team-mode.sql:ro
+      - ./certs:/certs:ro
+      - ./deploy/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lac"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  lac-data:
+  lac-team-data:

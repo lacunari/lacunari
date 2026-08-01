@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# crole — role registry. The library of expert specialist definitions the
+# orchestrator reads to spawn the right agent for a task (role = expert prompt + model
+# tier + tools + lane + DoD). Domain-agnostic; 
+#   crole list                     roles table (model · lane · description)
+#   crole show <role>              print a role definition file
+#   crole get  <role> <field>      print one frontmatter field (for the orchestrator)
+#   crole path                     print the roles directory
+# Roles live in $CROLE_DIR (default: the roles/ dir of this repo).
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+ROLES_DIR="${CROLE_DIR:-$REPO/roles}"
+[ -d "$ROLES_DIR" ] || { echo "✗ roles dir not found: $ROLES_DIR (set CROLE_DIR)"; exit 1; }
+
+# fm <file> <key> — read one scalar field from the YAML frontmatter (between the first
+# two '---' fences). Preserves ':' inside values (e.g. descriptions).
+fm() {
+  awk -v k="$2" '
+    /^---[[:space:]]*$/ { n++; next }
+    n==1 && match($0, "^"k"[[:space:]]*:[[:space:]]*") {
+      v=substr($0, RLENGTH+1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v ~ /^".*"$/) v=substr(v, 2, length(v)-2)   # strip one pair of surrounding quotes
+      print v; exit
+    }
+    n>=2 { exit }
+  ' "$1"
+}
+
+CMD="${1:-}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  list|ls|"")
+    printf "\n  ROLE REGISTRY   (%s)\n" "$ROLES_DIR"
+    printf "  %-18s %-7s %-13s %s\n" "ROLE" "MODEL" "LANE" "DESCRIPTION"
+    printf "  %s\n" "--------------------------------------------------------------------------------------------------"
+    shopt -s nullglob
+    count=0
+    for f in "$ROLES_DIR"/*.md; do
+      [ "$(basename "$f")" = "README.md" ] && continue
+      name="$(fm "$f" name)"; [ -z "$name" ] && name="$(basename "$f" .md)"
+      printf "  %-18s %-7s %-13s %s\n" \
+        "$name" "$(fm "$f" model)" "$(fm "$f" lane)" "$(fm "$f" description)"
+      count=$((count+1))
+    done
+    [ "$count" = 0 ] && echo "  (no roles found)"
+    printf "  %s\n" "--------------------------------------------------------------------------------------------------"
+    printf "  %s roles · 'crole show <role>' for the full definition\n\n" "$count"
+    ;;
+
+  show|cat)
+    R="${1:-}"; [ -z "$R" ] && { echo 'usage: crole show <role>'; exit 1; }
+    F="$ROLES_DIR/$(basename "${R%.md}").md"
+    [ -f "$F" ] || { echo "✗ no such role: $R (try: crole list)"; exit 1; }
+    cat "$F"
+    ;;
+
+  get)
+    R="${1:-}"; K="${2:-}"
+    if [ -z "$R" ] || [ -z "$K" ]; then echo 'usage: crole get <role> <field>'; exit 1; fi
+    F="$ROLES_DIR/$(basename "${R%.md}").md"
+    [ -f "$F" ] || { echo "✗ no such role: $R (try: crole list)"; exit 1; }
+    fm "$F" "$K"
+    ;;
+
+  path)
+    echo "$ROLES_DIR"
+    ;;
+
+  *)
+    cat >&2 <<'USAGE'
+crole — role registry (expert specialist definitions for spawning agents)
+  crole list                 roles table (model · lane · description)
+  crole show <role>          print a role definition
+  crole get  <role> <field>  print one frontmatter field (name/model/lane/tools/…)
+  crole path                 print the roles directory
+Roles dir: $CROLE_DIR (default <repo>/roles)
+USAGE
+    exit 1
+    ;;
+esac

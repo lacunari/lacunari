@@ -1,0 +1,272 @@
+<!doctype html>
+<!--
+  Lacunari — the fleet and the corpus on one screen.
+
+  No build step and no dependencies on purpose. Everything here is a fetch
+  against a Postgres view through PostgREST, which means adding a panel is
+  writing a SELECT rather than writing an endpoint. If this file ever needs a
+  bundler to stay readable, that is the signal to move to SvelteKit — not
+  before.
+-->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lacunari</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#e6edf3;
+    --dim:#8b949e; --blue:#2f81f7; --green:#3fb950; --amber:#d29922;
+    --red:#f85149; --purple:#a371f7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:var(--sans);
+         font-size:14px; line-height:1.5; }
+  header { display:flex; align-items:center; gap:16px; padding:14px 20px;
+           border-bottom:1px solid var(--line); position:sticky; top:0;
+           background:var(--bg); z-index:10; flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0; font-weight:700; letter-spacing:-0.01em; }
+  h1 span { color:var(--dim); font-weight:400; margin-left:8px; font-size:13px; }
+  #live { margin-left:auto; font-family:var(--mono); font-size:12px; color:var(--dim); }
+  #live b { color:var(--green); }
+  #live.stale b { color:var(--red); }
+  nav { display:flex; gap:4px; padding:0 20px; border-bottom:1px solid var(--line); }
+  nav button { background:none; border:0; border-bottom:2px solid transparent;
+               color:var(--dim); padding:10px 14px; cursor:pointer; font:inherit; }
+  nav button[aria-selected="true"] { color:var(--fg); border-bottom-color:var(--blue); }
+  main { padding:20px; display:grid; gap:16px;
+         grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); }
+  main.single { grid-template-columns:1fr; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+            padding:14px 16px; min-width:0; }
+  section h2 { font-size:12px; text-transform:uppercase; letter-spacing:0.08em;
+               color:var(--dim); margin:0 0 12px; font-weight:600; }
+  section h2 em { font-style:normal; color:var(--fg); font-family:var(--mono); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td, th { text-align:left; padding:5px 8px 5px 0; border-bottom:1px solid #21262d;
+           vertical-align:top; }
+  th { color:var(--dim); font-weight:500; font-size:11px; text-transform:uppercase; }
+  tr:last-child td { border-bottom:0; }
+  .mono { font-family:var(--mono); font-size:12px; }
+  .dim  { color:var(--dim); }
+  .pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px;
+          font-family:var(--mono); border:1px solid var(--line); }
+  .open{color:var(--blue);border-color:var(--blue)} .claimed{color:var(--amber);border-color:var(--amber)}
+  .done{color:var(--green);border-color:var(--green)} .blocked{color:var(--red);border-color:var(--red)}
+  .bar { display:inline-block; height:9px; background:var(--blue); border-radius:2px;
+         min-width:2px; vertical-align:middle; }
+  .missing { color:var(--amber); font-family:var(--mono); }
+  .missing .bar { background:#3d2f10; outline:1px dashed var(--amber); }
+  input[type=search] { width:100%; background:#0d1117; border:1px solid var(--line);
+      color:var(--fg); border-radius:6px; padding:8px 10px; font:inherit; }
+  .empty { color:var(--dim); font-style:italic; padding:6px 0; }
+  .err { color:var(--red); font-family:var(--mono); font-size:12px;
+         white-space:pre-wrap; }
+  .count { float:right; color:var(--dim); font-family:var(--mono); font-weight:400;
+           text-transform:none; letter-spacing:0; }
+</style>
+
+<header>
+  <h1>Lacunari <span id="sub">the fleet and the corpus</span></h1>
+  <div id="live">● <b>connecting…</b></div>
+</header>
+
+<nav>
+  <button data-tab="fleet"  aria-selected="true">Fleet</button>
+  <button data-tab="gaps"   aria-selected="false">What's missing</button>
+  <button data-tab="search" aria-selected="false">Library</button>
+</nav>
+
+<main id="root"></main>
+
+<script>
+// ── plumbing ────────────────────────────────────────────────────────────────
+// One helper. Every panel is a view name plus a PostgREST query string, which
+// is the whole point of putting the API in the database.
+async function view(name, qs = "") {
+  const res = await fetch(`/api/${name}?${qs}`, { headers: { Accept: "application/json" } });
+  const range = res.headers.get("Content-Range") || "";
+  const total = range.includes("/") ? range.split("/")[1] : null;
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.message || body.detail || `HTTP ${res.status}`);
+  return { rows: body, total };
+}
+
+const el = (html) => { const t = document.createElement("template");
+                       t.innerHTML = html.trim(); return t.content.firstChild; };
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g,
+  (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+
+function panel(title, total, inner) {
+  const count = total != null ? `<span class="count">${total}</span>` : "";
+  return `<section><h2>${title}${count}</h2>${inner}</section>`;
+}
+
+function table(cols, rows, render) {
+  if (!rows.length) return `<div class="empty">nothing here yet</div>`;
+  return `<table><thead><tr>${cols.map((c) => `<th>${c}</th>`).join("")}</tr></thead>
+          <tbody>${rows.map(render).join("")}</tbody></table>`;
+}
+
+// ── tabs ────────────────────────────────────────────────────────────────────
+const root = document.getElementById("root");
+let current = "fleet";
+
+const TABS = {
+  // The HUD: who is alive, what they hold, what is stuck.
+  async fleet() {
+    const [board, presence, lanes] = await Promise.all([
+      view("lac_v_board", "order=priority.asc,id.desc&limit=40"),
+      view("lac_v_presence", "order=last_seen.desc&limit=25"),
+      view("lac_v_lanes", "limit=25").catch(() => ({ rows: [], total: null })),
+    ]);
+
+    const byState = {};
+    for (const t of board.rows) byState[t.state] = (byState[t.state] || 0) + 1;
+    const summary = ["open", "claimed", "blocked", "done"]
+      .filter((s) => byState[s])
+      .map((s) => `<span class="pill ${s}">${byState[s]} ${s}</span>`).join(" ") ||
+      `<span class="dim">no tasks</span>`;
+
+    root.className = "";
+    root.innerHTML =
+      panel("Agents", presence.total, table(
+        ["agent", "status", "in flight", "idle"], presence.rows,
+        (a) => `<tr>
+          <td class="mono">${esc(a.agent)}${a.role ? `<span class="dim"> · ${esc(a.role)}</span>` : ""}</td>
+          <td class="dim">${esc(a.status ?? "—")}</td>
+          <td class="mono">${esc(a.tasks_in_flight ?? 0)}</td>
+          <td class="mono dim">${a.idle_minutes != null ? esc(a.idle_minutes) + "m" : "—"}</td>
+        </tr>`)) +
+
+      panel("Board " + summary, board.total, table(
+        ["#", "task", "state", "owner"], board.rows,
+        (t) => `<tr>
+          <td class="mono dim">${esc(t.id)}</td>
+          <td>${esc(t.title)}
+              ${t.blocker ? `<div class="err">⚠ ${esc(t.blocker)}</div>` : ""}</td>
+          <td><span class="pill ${esc(t.state)}">${esc(t.state)}</span></td>
+          <td class="mono dim">${esc(t.owner ?? "—")}</td>
+        </tr>`)) +
+
+      (lanes.rows.length ? panel("Lanes", lanes.total, table(
+        ["lane", "open", "claimed"], lanes.rows,
+        (l) => `<tr><td class="mono">${esc(l.lane ?? l.lane_tag ?? "—")}</td>
+                    <td class="mono">${esc(l.open ?? "—")}</td>
+                    <td class="mono">${esc(l.claimed ?? "—")}</td></tr>`)) : "");
+  },
+
+  // The differentiator. You cannot grep for absence, so this is the screen
+  // that has no equivalent anywhere else.
+  async gaps() {
+    const [sugg, gaps] = await Promise.all([
+      view("lac_v_suggestions", "order=priority.asc&limit=60"),
+      view("lac_v_timeline_gaps", "order=name.asc&limit=60")
+        .catch(() => ({ rows: [], total: null })),
+    ]);
+
+    // Group timeline holes by subject so a run of missing years reads as one
+    // lead rather than five identical rows.
+    const bySubject = new Map();
+    for (const g of gaps.rows) {
+      if (!bySubject.has(g.name)) bySubject.set(g.name, { ...g, years: [] });
+      bySubject.get(g.name).years.push(g.missing_year);
+    }
+
+    root.className = "single";
+    root.innerHTML =
+      panel("Suggested work <em>lac web suggest --dispatch</em>", sugg.total, table(
+        ["kind", "about", "what is missing", "p"], sugg.rows,
+        (s) => `<tr>
+          <td class="mono dim">${esc(s.kind)}</td>
+          <td>${esc(s.about)}</td>
+          <td>${esc(s.title)}<div class="dim">${esc(s.detail)}</div></td>
+          <td class="mono">${esc(s.priority)}</td>
+        </tr>`)) +
+
+      panel("Timeline holes", bySubject.size || null,
+        bySubject.size ? [...bySubject.values()].map((g) => `
+          <div style="margin-bottom:12px">
+            <div class="mono">${esc(g.name)}
+              <span class="dim">${esc(g.from_yr)}–${esc(g.to_yr)},
+              ${esc(g.years_held)} years held</span></div>
+            <div class="missing">${g.years.map((y) =>
+              `<span class="bar" style="width:14px"></span> ${esc(y)}`).join("  ")}
+              <span class="dim">missing</span></div>
+          </div>`).join("")
+        : `<div class="empty">no holes — either the corpus is complete or nothing is extracted yet</div>`);
+  },
+
+  // The research half: search what you actually hold.
+  async search(q = "") {
+    const filter = q ? `title=ilike.*${encodeURIComponent(q)}*&` : "";
+    const lib = await view("lac_v_library", `${filter}order=added_at.desc&limit=50`);
+
+    root.className = "single";
+    root.innerHTML =
+      panel("Library", lib.total, `
+        <input type="search" id="q" placeholder="search titles…" value="${esc(q)}">
+        <div style="height:10px"></div>` +
+        table(["title", "date", "type", "words", "copies"], lib.rows,
+          (d) => `<tr>
+            <td>${esc(d.title)}<div class="mono dim">${esc(d.short_hash)}</div></td>
+            <td class="mono dim">${esc(d.doc_date ?? "—")}</td>
+            <td class="mono dim">${esc(d.media_type ?? "—")}</td>
+            <td class="mono">${d.has_text ? esc(d.word_count ?? "—") : '<span class="dim">not read</span>'}</td>
+            <td class="mono dim">${esc(d.copies ?? 1)}</td>
+          </tr>`));
+
+    const box = document.getElementById("q");
+    box.focus(); box.setSelectionRange(q.length, q.length);
+    let t;
+    box.addEventListener("input", (e) => {
+      clearTimeout(t);
+      const v = e.target.value;
+      t = setTimeout(() => TABS.search(v), 200);   // debounce; the DB is fast, the typist is not
+    });
+  },
+};
+
+async function draw() {
+  try { await TABS[current](); }
+  catch (e) {
+    root.className = "single";
+    root.innerHTML = panel("Cannot reach the API", null,
+      `<div class="err">${esc(e.message)}</div>
+       <p class="dim">Is PostgREST running?
+       <span class="mono">postgrest ui/postgrest.conf</span></p>`);
+  }
+}
+
+document.querySelectorAll("nav button").forEach((b) =>
+  b.addEventListener("click", () => {
+    document.querySelectorAll("nav button").forEach((x) =>
+      x.setAttribute("aria-selected", String(x === b)));
+    current = b.dataset.tab;
+    draw();
+  }));
+
+// ── realtime ────────────────────────────────────────────────────────────────
+// The stream carries ids, not content, so the only sane reaction is to refetch
+// what is on screen. Coalesced, because a batch insert fires one event per row
+// and redrawing 200 times would be worse than not being live at all.
+const live = document.getElementById("live");
+let pending;
+const es = new EventSource("/events");
+es.onopen = () => { live.className = ""; live.innerHTML = "● <b>live</b>"; };
+es.onerror = () => { live.className = "stale"; live.innerHTML = "● <b>reconnecting…</b>"; };
+es.onmessage = (m) => {
+  let msg = {}; try { msg = JSON.parse(m.data); } catch {}
+  if (msg.type === "error") {
+    live.className = "stale";
+    live.innerHTML = `● <b>${esc(msg.detail || "database error")}</b>`;
+    return;
+  }
+  live.className = ""; live.innerHTML = "● <b>live</b>";
+  if (current === "search") return;      // don't yank the field out from under a typist
+  clearTimeout(pending);
+  pending = setTimeout(draw, 300);
+};
+
+draw();
+</script>

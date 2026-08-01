@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# lac-spend — what your agents are costing you, and how to cap it.
+#
+#   lac spend                      today, by lane
+#   lac spend --days 7 --by agent  a week, by agent
+#   lac spend --by task            the most expensive individual tasks
+#   lac spend --json
+#   lac spend budget                     show the ceilings
+#   lac spend budget lane:research 5.00  set one ($/day)
+#   lac spend budget global 20.00
+#   lac spend budget lane:research off   remove it
+#
+# Costs are recorded by workers when the executor reports them (see
+# docs/COSTS.md). A budget is a HARD ceiling: once today's spend for a scope
+# reaches it, workers stop claiming work in that scope rather than going over.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_costs');" 2>/dev/null)" ] || {
+  echo "✗ cost tracking is not installed. Apply it once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f schema/002_fleet.sql" >&2; exit 3; }
+
+# ── logging human time ───────────────────────────────────────────────────────
+# The expensive half of a project is people. Recorded in the same table as model
+# spend so one query answers "what did this actually cost".
+if [ "${1:-}" = "time" ]; then
+  TASK="${2:-}"; MINS="${3:-}"; RATE="${4:-${LAC_HOURLY_RATE:-}}"
+  if ! lac_is_int "${TASK:-}" || [ -z "$MINS" ]; then
+    echo 'usage: lac spend time <task-id> <minutes> [hourly-rate]' >&2
+    echo '   e.g. lac spend time 42 90 150     90 minutes at $150/hour' >&2; exit 1; fi
+  echo "$MINS" | grep -qE '^[0-9]+(\.[0-9]+)?$' || { echo "✗ minutes must be a number" >&2; exit 1; }
+  [ -n "$RATE" ] && { echo "$RATE" | grep -qE '^[0-9]+(\.[0-9]+)?$' \
+    || { echo "✗ hourly rate must be a number" >&2; exit 1; }; }
+  lac_need_name || exit 3
+  [ -n "$(sq1 "SELECT 1 FROM lac_tasks WHERE id = :id;" -v id="$TASK")" ] \
+    || { echo "✗ no task #$TASK" >&2; exit 1; }
+  sq1 "INSERT INTO lac_costs(task_id, agent, lane, minutes, is_human, rate_micros, note)
+       SELECT :id, :'a', t.lane_tag, :'m'::numeric, true,
+              (NULLIF(:'r','')::numeric * 1000000)::bigint,
+              'logged by ' || :'a'
+         FROM lac_tasks t WHERE t.id = :id;" \
+      -v id="$TASK" -v a="$LAC_NAME" -v m="$MINS" -v r="${RATE:-}" >/dev/null || exit 1
+  echo "✓ logged ${MINS}m on #$TASK as $LAC_NAME${RATE:+ at \$$RATE/hr}"
+  exit 0
+fi
+
+# ── budgets ──────────────────────────────────────────────────────────────────
+if [ "${1:-}" = "budget" ]; then
+  SCOPE="${2:-}"; AMOUNT="${3:-}"
+  if [ -z "$SCOPE" ]; then
+    sq "SELECT b.scope,
+               COALESCE('\$' || to_char(b.daily_micros/1000000.0,'FM999990.00'), '-')  AS money_cap,
+               COALESCE('\$' || to_char(lac_spent_today(b.scope)/1000000.0,'FM999990.00'), '-') AS money_spent,
+               COALESCE(to_char(b.daily_minutes,'FM999990') || 'm', '-')             AS time_cap,
+               to_char(lac_minutes_today(b.scope),'FM999990') || 'm'               AS time_spent,
+               CASE WHEN (b.daily_micros IS NOT NULL AND lac_spent_today(b.scope) >= b.daily_micros)
+                      OR (b.daily_minutes IS NOT NULL AND lac_minutes_today(b.scope) >= b.daily_minutes)
+                    THEN 'EXHAUSTED — work stopped' ELSE 'ok' END                    AS status
+          FROM lac_budgets b ORDER BY b.scope;"
+    exit 0
+  fi
+  case "$SCOPE" in
+    global|lane:*|agent:*) : ;;
+    tree:*)
+      TID="${SCOPE#tree:}"
+      lac_is_int "$TID" || { echo "✗ tree scope needs a task id, e.g. tree:42" >&2; exit 1; }
+      [ -n "$(sq1 "SELECT 1 FROM lac_tasks WHERE id = :id;" -v id="$TID")" ] \
+        || { echo "✗ no task #$TID to scope a budget to" >&2; exit 1; } ;;
+    *) echo "✗ scope must be 'global', 'lane:<n>', 'agent:<n>' or 'tree:<task-id>' (got: $SCOPE)" >&2; exit 1 ;;
+  esac
+  if [ "$AMOUNT" = "off" ]; then
+    OUT="$(sq1 "DELETE FROM lac_budgets WHERE scope = :'s' RETURNING scope;" -v s="$SCOPE")"
+    [ -n "$OUT" ] && echo "✓ budget removed for $SCOPE" || { echo "✗ no budget set for $SCOPE" >&2; exit 1; }
+    exit 0
+  fi
+  # "5.00" is dollars per day; "90m" or "6h" is human time per day. A scope can
+  # carry both, and whichever runs out first stops the work.
+  case "${AMOUNT:-}" in
+    *m|*h)
+      NUM="${AMOUNT%[mh]}"
+      echo "$NUM" | grep -qE '^[0-9]+(\.[0-9]+)?$' \
+        || { echo "✗ time must look like 90m or 6h" >&2; exit 1; }
+      case "$AMOUNT" in
+        *h) MINUTES="$(sq1 "SELECT (:'n'::numeric * 60)::text;" -v n="$NUM")" ;;
+        *)  MINUTES="$NUM" ;;
+      esac
+      sq1 "INSERT INTO lac_budgets(scope, daily_minutes, updated_at)
+           VALUES (:'s', :'m'::numeric, now())
+           ON CONFLICT (scope) DO UPDATE SET daily_minutes = excluded.daily_minutes, updated_at = now()
+           RETURNING scope;" -v s="$SCOPE" -v m="$MINUTES" >/dev/null || exit 1
+      echo "✓ $SCOPE capped at $MINUTES human minutes/day — work stops there once it is reached"
+      exit 0 ;;
+  esac
+  echo "${AMOUNT:-}" | grep -qE '^[0-9]+(\.[0-9]{1,6})?$' \
+    || { echo "✗ amount must be dollars (5.00) or human time (90m, 6h), or 'off'" >&2; exit 1; }
+  # Converted with numeric in SQL, never with shell floating point.
+  sq1 "INSERT INTO lac_budgets(scope, daily_micros, updated_at)
+       VALUES (:'s', (:'a'::numeric * 1000000)::bigint, now())
+       ON CONFLICT (scope) DO UPDATE SET daily_micros = excluded.daily_micros, updated_at = now()
+       RETURNING scope;" -v s="$SCOPE" -v a="$AMOUNT" >/dev/null || exit 1
+  echo "✓ $SCOPE capped at \$$AMOUNT/day — workers stop claiming there once it is reached"
+  exit 0
+fi
+
+# ── reporting ────────────────────────────────────────────────────────────────
+DAYS=1
+BY="lane"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --days) DAYS="${2:-1}"; shift 2 ;;
+    --by)   BY="${2:-lane}"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+lac_is_int "$DAYS" || { echo "✗ --days must be a number" >&2; exit 2; }
+
+SINCE="now() - make_interval(days => $DAYS)"
+
+case "$BY" in
+  task)
+    Q="SELECT c.task_id AS task, left(COALESCE(t.title,'(deleted)'), 40) AS title,
+              max(c.lane) AS lane,
+              round(sum(c.cost_micros)/1000000.0, 4) AS cost,
+              sum(c.input_tokens) AS in_tok, sum(c.output_tokens) AS out_tok
+         FROM lac_costs c LEFT JOIN lac_tasks t ON t.id = c.task_id
+        WHERE c.at >= $SINCE
+        GROUP BY c.task_id, t.title
+        ORDER BY sum(c.cost_micros) DESC LIMIT 25" ;;
+  agent)
+    Q="SELECT agent, count(DISTINCT task_id) AS tasks,
+              round(sum(cost_micros)/1000000.0, 4) AS cost,
+              sum(input_tokens) AS in_tok, sum(output_tokens) AS out_tok
+         FROM lac_costs WHERE at >= $SINCE GROUP BY agent ORDER BY sum(cost_micros) DESC" ;;
+  day)
+    Q="SELECT date_trunc('day', at)::date AS day, count(DISTINCT task_id) AS tasks,
+              round(sum(cost_micros)/1000000.0, 4) AS cost
+         FROM lac_costs WHERE at >= $SINCE GROUP BY 1 ORDER BY 1 DESC" ;;
+  tree)
+    Q="SELECT t.id AS tree, left(t.title, 34) AS department,
+              round(sum(c.cost_micros)/1000000.0, 4) AS cost,
+              count(DISTINCT c.task_id) AS tasks
+         FROM lac_costs c
+         JOIN lac_tasks d ON d.id = c.task_id
+         JOIN lac_tasks t ON t.id = ANY(d.tree_path) OR t.id = d.id
+        WHERE c.at >= $SINCE AND t.parent_id IS NULL
+        GROUP BY t.id, t.title ORDER BY sum(c.cost_micros) DESC" ;;
+  true|total)
+    Q="SELECT COALESCE(lane,'(none)') AS lane,
+              count(DISTINCT task_id) AS tasks,
+              round(sum(minutes),1) AS human_min,
+              round(sum(cost_micros)/1000000.0, 2) AS model_cost,
+              round(sum(minutes/60.0 * COALESCE(rate_micros,0)/1000000.0), 2) AS labour_cost,
+              round(sum(cost_micros)/1000000.0
+                    + sum(minutes/60.0 * COALESCE(rate_micros,0)/1000000.0), 2) AS total
+         FROM lac_costs WHERE at >= $SINCE GROUP BY lane
+        ORDER BY 6 DESC NULLS LAST" ;;
+  model)
+    Q="SELECT COALESCE(model,'(unreported)') AS model, count(*) AS calls,
+              round(sum(cost_micros)/1000000.0, 4) AS cost,
+              sum(input_tokens) AS in_tok, sum(output_tokens) AS out_tok
+         FROM lac_costs WHERE at >= $SINCE GROUP BY model ORDER BY sum(cost_micros) DESC" ;;
+  *)
+    Q="SELECT COALESCE(lane,'(none)') AS lane, count(DISTINCT task_id) AS tasks,
+              count(DISTINCT agent) AS agents,
+              round(sum(cost_micros)/1000000.0, 4) AS cost,
+              sum(input_tokens) AS in_tok, sum(output_tokens) AS out_tok
+         FROM lac_costs WHERE at >= $SINCE GROUP BY lane ORDER BY sum(cost_micros) DESC" ;;
+esac
+
+if [ "${LAC_JSON:-0}" = 1 ]; then
+  sqj "$Q"
+  exit 0
+fi
+
+# The footer must agree with the table above it. A "true cost" report whose
+# total silently omits labour is worse than no total.
+TOTAL="$(sq1 "SELECT to_char(COALESCE(sum(cost_micros),0)/1000000.0, 'FM999990.0000')
+                FROM lac_costs WHERE at >= $SINCE;")"
+NTASK="$(sq1 "SELECT count(DISTINCT task_id) FROM lac_costs WHERE at >= $SINCE;")"
+MINUTES="$(sq1 "SELECT to_char(COALESCE(sum(minutes),0), 'FM999990.0') FROM lac_costs WHERE at >= $SINCE;")"
+LABOUR="$(sq1 "SELECT to_char(COALESCE(sum(minutes/60.0 * COALESCE(rate_micros,0)/1000000.0),0), 'FM999990.00')
+                 FROM lac_costs WHERE at >= $SINCE;")"
+GRAND="$(sq1 "SELECT to_char(COALESCE(sum(cost_micros)/1000000.0,0)
+                          + COALESCE(sum(minutes/60.0 * COALESCE(rate_micros,0)/1000000.0),0), 'FM999990.00')
+                 FROM lac_costs WHERE at >= $SINCE;")"
+
+printf '\n  SPEND — last %s day(s), by %s\n\n' "$DAYS" "$BY"
+sq "$Q;"
+printf '\n  %s task(s) · $%s model' "${NTASK:-0}" "${TOTAL:-0}"
+[ "${MINUTES:-0}" != "0.0" ] && printf ' · %sm human ($%s labour) · $%s all in' \
+  "${MINUTES}" "${LABOUR:-0.00}" "${GRAND:-0.00}"
+printf '\n'
+
+EXHAUSTED="$(sq1 "SELECT string_agg(scope, ', ') FROM lac_budgets b
+                   WHERE lac_spent_today(b.scope) >= b.daily_micros;")"
+[ -n "$EXHAUSTED" ] && printf '  \033[31mbudget exhausted, work stopped:\033[0m %s\n' "$EXHAUSTED"
+
+if [ -z "$(sq1 "SELECT 1 FROM lac_costs LIMIT 1;")" ]; then
+  cat <<'EOF'
+
+  No cost data yet. Workers record it when the executor reports it — write
+  "<micros> <model> <in_tokens> <out_tokens>" to $LAC_COST_FILE.
+  See docs/COSTS.md.
+EOF
+fi
+echo

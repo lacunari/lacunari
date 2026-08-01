@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# cpod — sub-teams (tables: lac_pods, lac_pod_members).
+#
+# A pod is bookkeeping over the primitives you already have, not a new mechanism:
+#   messaging   `csend #<pod> "..."`   is the pod channel
+#   backlog     lane `pod:<name>`      is the pod's task queue
+#   membership  agent names            soft references to the identity registry
+# If you are running a handful of agents you do not need this. It earns its keep
+# when one bus and one queue get crowded enough that people stop reading them.
+#
+#   cpod create <name> [--goal "..."] [--lead <agent>] [--channel <ch>]
+#   cpod join <pod> <agent> [--role <r>]
+#   cpod list
+#   cpod members <pod>
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+pod_exists()  { [ -n "$(sq1 "SELECT 1 FROM lac_pods WHERE pod_name = :'p';" -v p="$1")" ]; }
+pod_channel() { sq1 "SELECT channel FROM lac_pods WHERE pod_name = :'p';" -v p="$1"; }
+
+CMD="${1:-}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  create)
+    NAME="${1:-}"; shift 2>/dev/null || true
+    GOAL=""; LEAD=""; CHANNEL=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --goal)    GOAL="${2:-}";    shift 2;;
+        --lead)    LEAD="${2:-}";    shift 2;;
+        --channel) CHANNEL="${2:-}"; shift 2;;
+        *) echo "unknown flag: $1" >&2; exit 1;;
+      esac
+    done
+    [ -z "$NAME" ] && { echo 'usage: cpod create <name> [--goal "..."] [--lead <agent>] [--channel <ch>]' >&2; exit 1; }
+    CHANNEL="${CHANNEL#\#}"
+    [ -z "$CHANNEL" ] && CHANNEL="$NAME"
+    lac_need_name || exit 3
+    OUT="$(sq1 "INSERT INTO lac_pods(pod_name,goal,channel,lead_agent,status,created_by,created_at)
+                VALUES (:'n', NULLIF(:'g',''), :'c', NULLIF(:'l',''), 'active', :'b', now())
+                ON CONFLICT (pod_name) DO NOTHING RETURNING pod_name;" \
+               -v n="$NAME" -v g="$GOAL" -v c="$CHANNEL" -v l="$LEAD" -v b="$LAC_NAME")"
+    [ -z "$OUT" ] && { echo "✗ pod '$NAME' already exists (try: cpod members $NAME)" >&2; exit 1; }
+    if [ -n "$LEAD" ]; then
+      sq "INSERT INTO lac_pod_members(pod_name,agent_name,role_in_pod,joined_at)
+          VALUES (:'n', :'a', 'lead', now())
+          ON CONFLICT (pod_name,agent_name) DO UPDATE SET role_in_pod='lead';" \
+         -v n="$NAME" -v a="$LEAD" -q >/dev/null
+    fi
+    echo "✓ pod '$NAME' created — channel #$CHANNEL${LEAD:+, lead $LEAD}, task lane pod:$NAME"
+    ;;
+
+  join)
+    POD="${1:-}"; AGENT="${2:-}"; shift 2 2>/dev/null || true
+    ROLE="member"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --role) ROLE="${2:-}"; shift 2;;
+        *) echo "unknown flag: $1" >&2; exit 1;;
+      esac
+    done
+    if [ -z "$POD" ] || [ -z "$AGENT" ]; then echo 'usage: cpod join <pod> <agent> [--role <r>]' >&2; exit 1; fi
+    pod_exists "$POD" || { echo "✗ no such pod: $POD (try: cpod list)" >&2; exit 1; }
+    OUT="$(sq1 "INSERT INTO lac_pod_members(pod_name,agent_name,role_in_pod,joined_at)
+                VALUES (:'n', :'a', :'r', now())
+                ON CONFLICT (pod_name,agent_name) DO UPDATE SET role_in_pod = excluded.role_in_pod
+                RETURNING agent_name;" -v n="$POD" -v a="$AGENT" -v r="$ROLE")"
+    [ -n "$OUT" ] && echo "✓ $AGENT joined pod '$POD' as $ROLE — channel #$(pod_channel "$POD")" \
+      || { echo "✗ join failed" >&2; exit 1; }
+    ;;
+
+  list|ls|"")
+    sq "SELECT p.pod_name AS pod, p.status, '#'||p.channel AS channel,
+               COALESCE(p.lead_agent,'-') AS lead,
+               (SELECT count(*) FROM lac_pod_members m WHERE m.pod_name = p.pod_name) AS members,
+               to_char(p.created_at,'MM-DD HH24:MI') AS created,
+               COALESCE(left(p.goal,48),'-') AS goal
+          FROM lac_pods p ORDER BY p.created_at, p.pod_name;"
+    ;;
+
+  members)
+    POD="${1:-}"
+    [ -z "$POD" ] && { echo 'usage: cpod members <pod>' >&2; exit 1; }
+    pod_exists "$POD" || { echo "✗ no such pod: $POD (try: cpod list)" >&2; exit 1; }
+    sq "SELECT agent_name AS agent, role_in_pod AS role, to_char(joined_at,'MM-DD HH24:MI') AS joined
+          FROM lac_pod_members WHERE pod_name = :'p'
+         ORDER BY (role_in_pod='lead') DESC, joined_at;" -v p="$POD"
+    ;;
+
+  *)
+    sed -n '2,17p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+    ;;
+esac

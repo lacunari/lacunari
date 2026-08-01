@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# lac-verify — check someone else's result by re-deriving it.
+#
+#   lac verify <attestation-id>     re-run the method, compare the hashes
+#   lac verify --task <id>          every attestation on a task
+#   lac verify --all                everything re-derivable that you have not checked
+#   lac verify status               what has been checked, and by how many peers
+#
+# This is the point of the whole provenance layer. An attestation says "I got
+# this answer, by this method, from these inputs." Verification runs the method
+# again somewhere else and compares the output byte for byte.
+#
+# Three verdicts, recorded permanently:
+#
+#   reproduced     same bytes. The claim now has an independent confirmation.
+#   differs        different bytes. The attestation is marked DISPUTED — which
+#                  is information, not an accusation: a method can be
+#                  non-deterministic, environment-dependent, or simply wrong.
+#   unverifiable   could not run it (missing inputs, no method, kind=recorded).
+#                  Never counted for or against.
+#
+# ⚠ Verification RUNS THE RECORDED METHOD as a shell command. Only verify
+# attestations from peers permitted to run code on this machine. In an open
+# fleet, run this in a sandbox.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_attestations');" 2>/dev/null)" ] || {
+  echo "✗ provenance is not installed:  psql \"\$LAC_DSN\" -f schema/007_provenance.sql" >&2; exit 3; }
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@" | awk '{print $1}'
+  elif command -v shasum   >/dev/null 2>&1; then shasum -a 256 "$@" | awk '{print $1}'
+  else echo "✗ neither sha256sum nor shasum is available" >&2; return 3
+  fi
+}
+
+TIMEOUT="${LAC_VERIFY_TIMEOUT:-300}"
+
+if [ "${1:-}" = "status" ]; then
+  if [ "${LAC_JSON:-0}" = 1 ]; then
+    sqj "SELECT * FROM lac_v_provenance ORDER BY at DESC"; exit 0
+  fi
+  sq "SELECT id, short_hash, kind, agent, left(claim,40) AS claim,
+             checks, independent_confirmations AS peers, standing
+        FROM lac_v_provenance ORDER BY (standing='DISPUTED') DESC, at DESC LIMIT 40;"
+  D="$(sq1 "SELECT count(*) FROM lac_v_provenance WHERE standing='DISPUTED';")"
+  [ "${D:-0}" != "0" ] && printf '\n  %s disputed result(s) — someone re-derived a different answer\n\n' "$D"
+  exit 0
+fi
+
+TASK=""; ALL=0; IDS=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --task) TASK="${2:-}"; shift 2 ;;
+    --all)  ALL=1; shift ;;
+    -h|--help) sed -n '2,26p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) IDS="${IDS:+$IDS,}$1"; shift ;;
+  esac
+done
+lac_need_name || exit 3
+
+if [ -n "$TASK" ]; then
+  lac_is_int "$TASK" || { echo "✗ --task needs an id" >&2; exit 1; }
+  ROWS="$(sq1 "SELECT id FROM lac_attestations WHERE task_id = :t ORDER BY id;" -v t="$TASK")"
+elif [ "$ALL" = 1 ]; then
+  # Only what is worth trying: exact, with a method, that this verifier has not
+  # already checked. Re-running your own verification proves nothing new.
+  ROWS="$(sq1 "SELECT a.id FROM lac_attestations a
+                WHERE a.kind = 'exact' AND a.method IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM lac_verifications v
+                                   WHERE v.attestation_id = a.id AND v.verifier = :'me')
+                ORDER BY a.id;" -v me="$LAC_NAME")"
+elif [ -n "$IDS" ]; then
+  ROWS="$(printf '%s' "$IDS" | tr ',' '\n')"
+else
+  echo 'usage: lac verify <attestation-id> | --task <id> | --all | status' >&2; exit 1
+fi
+
+[ -z "$ROWS" ] && { echo "nothing to verify"; exit 0; }
+
+REPRO=0; DIFF=0; SKIP=0
+while read -r AID; do
+  [ -z "${AID:-}" ] && continue
+  lac_is_int "$AID" || { echo "✗ not an attestation id: $AID" >&2; continue; }
+
+  ROW="$(sq1 "SELECT kind || E'\037' || output_hash || E'\037' || COALESCE(method,'')
+                  || E'\037' || agent || E'\037' || left(claim, 60)
+                FROM lac_attestations WHERE id = :i;" -v i="$AID")"
+  [ -z "$ROW" ] && { echo "✗ no attestation #$AID" >&2; continue; }
+  IFS=$'\037' read -r KIND EXPECTED METHOD AGENT CLAIM <<< "$ROW"
+
+  record() {  # verdict, observed hash, detail
+    sq1 "INSERT INTO lac_verifications(attestation_id, verifier, verdict, observed_hash, detail)
+         VALUES (:i, :'me', :'v', NULLIF(:'o',''), NULLIF(:'d',''));" \
+        -v i="$AID" -v me="$LAC_NAME" -v v="$1" -v o="${2:-}" -v d="${3:-}" >/dev/null
+  }
+
+  if [ "$KIND" != "exact" ]; then
+    printf '  ? #%-4s %-14s recorded, not re-derivable — nothing to re-run\n' "$AID" "$AGENT"
+    record unverifiable "" "attestation is kind=recorded"
+    SKIP=$((SKIP+1)); continue
+  fi
+  if [ -z "$METHOD" ]; then
+    printf '  ? #%-4s %-14s no method recorded\n' "$AID" "$AGENT"
+    record unverifiable "" "no method recorded"
+    SKIP=$((SKIP+1)); continue
+  fi
+
+  OUT="$(mktemp)"; ERRF="$(mktemp)"
+  RUNNER=(); command -v timeout >/dev/null 2>&1 && RUNNER=(timeout "$TIMEOUT")
+  set +e
+  "${RUNNER[@]}" bash -c "$METHOD" > "$OUT" 2>"$ERRF"
+  RC=$?
+  set -e
+
+  if [ "$RC" -ne 0 ]; then
+    ERR="$(head -c 200 "$ERRF" | tr '\n' ' ')"
+    printf '  ? #%-4s %-14s the method would not run (rc=%s)\n' "$AID" "$AGENT" "$RC"
+    record unverifiable "" "method exited $RC: $ERR"
+    SKIP=$((SKIP+1)); rm -f "$OUT" "$ERRF"; continue
+  fi
+
+  GOT="$(sha256_of "$OUT")"
+  rm -f "$OUT" "$ERRF"
+
+  if [ "$GOT" = "$EXPECTED" ]; then
+    printf '  ✓ #%-4s %-14s reproduced  %s\n' "$AID" "$AGENT" "${CLAIM:0:44}"
+    record reproduced "$GOT" ""
+    REPRO=$((REPRO+1))
+  else
+    printf '  ✗ #%-4s %-14s DIFFERS     expected %s… got %s…\n' \
+      "$AID" "$AGENT" "${EXPECTED:0:10}" "${GOT:0:10}"
+    record differs "$GOT" "re-derivation produced different bytes"
+    DIFF=$((DIFF+1))
+  fi
+done <<< "$ROWS"
+
+printf '\n  reproduced %s · differs %s · unverifiable %s   (as %s)\n\n' \
+  "$REPRO" "$DIFF" "$SKIP" "$LAC_NAME"
+[ "$DIFF" -gt 0 ] && exit 1
+exit 0

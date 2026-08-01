@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# extractors/exif — what a photograph knows about itself.
+#
+#   stdout            any description/comment text found
+#   $LAC_META_FILE  facets: camera, lens, timestamp, GPS, dimensions
+#
+# Uses exiftool when present, then Python's Pillow, then gives up quietly. A
+# scan with no EXIF is not an error — it is a photo whose camera did not say.
+#
+# Set LAC_EXTRACT_DEBUG=1 to learn WHY nothing came out. Extractors are silent
+# by design (one bad file must not fail a 50k-file scan), and silence is very
+# hard to debug from the outside.
+set -u
+F="${1:-}"; [ -f "$F" ] || exit 0
+META="${LAC_META_FILE:-/dev/null}"
+
+note() { [ -n "${LAC_EXTRACT_DEBUG:-}" ] && printf 'exif: %s\n' "$*" >&2; return 0; }
+ERRSINK=/dev/null; [ -n "${LAC_EXTRACT_DEBUG:-}" ] && ERRSINK=/dev/stderr
+
+# ── choosing an interpreter ──────────────────────────────────────────────────
+# "python3 exists" is not the same as "python3 can import Pillow", and on macOS
+# they routinely disagree: /usr/bin/python3 is a universal shim whose child
+# architecture follows the calling process, so the SAME path can be arm64 from
+# your shell and x86_64 from a script — and a wheel built for one will not load
+# under the other. Probe for the capability, not the binary.
+#
+# On macOS `arch -<abi>` pins the child back to a chosen architecture. We do not
+# try to work out which one is right — under Rosetta even `uname -m` reports the
+# translated ABI, so any guess can be wrong. Offer both and let the probe pick
+# the one that can actually load the wheel.
+pick_python() {
+  local p a cand=()
+  for p in "${LAC_PYTHON:-}" python3 python3.13 python3.12 python3.11 \
+           /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    [ -n "$p" ] || continue
+    command -v "$p" >/dev/null 2>&1 || continue
+    cand+=("$p")
+    if [ "$(uname -s)" = "Darwin" ] && command -v arch >/dev/null 2>&1; then
+      for a in arm64 x86_64; do cand+=("arch -$a $p"); done
+    fi
+  done
+  for p in "${cand[@]:-}"; do
+    [ -n "$p" ] || continue
+    # $p may carry an `arch -arm64` prefix, so it must stay unquoted.
+    # shellcheck disable=SC2086
+    if $p -c 'from PIL import Image' >/dev/null 2>&1; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+
+if command -v exiftool >/dev/null 2>&1; then
+  note "using exiftool"
+  exiftool -s -n -Make -Model -LensModel -DateTimeOriginal -CreateDate \
+           -GPSLatitude -GPSLongitude -GPSAltitude -ImageWidth -ImageHeight \
+           -ISO -FNumber -ExposureTime -Artist -Copyright -ImageDescription \
+           "$F" 2>/dev/null \
+  | while IFS= read -r line; do
+      k="${line%%:*}"; v="${line#*: }"
+      k="$(printf '%s' "$k" | tr -d ' ')"; v="$(printf '%s' "$v" | sed 's/^ *//;s/ *$//')"
+      [ -z "$v" ] && continue
+      case "$k" in
+        Make)              printf 'exif.camera_make\t%s\n' "$v" ;;
+        Model)             printf 'exif.camera_model\t%s\n' "$v" ;;
+        LensModel)         printf 'exif.lens\t%s\n' "$v" ;;
+        DateTimeOriginal|CreateDate) printf 'exif.taken_at\t%s\n' "$v" ;;
+        GPSLatitude)       printf 'exif.gps_lat\t%s\n' "$v" ;;
+        GPSLongitude)      printf 'exif.gps_lon\t%s\n' "$v" ;;
+        GPSAltitude)       printf 'exif.altitude\t%s\n' "$v" ;;
+        ImageWidth)        printf 'image.width\t%s\n' "$v" ;;
+        ImageHeight)       printf 'image.height\t%s\n' "$v" ;;
+        ISO)               printf 'exif.iso\t%s\n' "$v" ;;
+        FNumber)           printf 'exif.aperture\t%s\n' "$v" ;;
+        ExposureTime)      printf 'exif.exposure\t%s\n' "$v" ;;
+        Artist)            printf 'exif.artist\t%s\n' "$v" ;;
+        Copyright)         printf 'exif.copyright\t%s\n' "$v" ;;
+        ImageDescription)  printf 'exif.description\t%s\n' "$v" ;;
+      esac
+    done >> "$META"
+elif PY="$(pick_python)"; then
+  note "using $PY"
+  # $PY may carry an `arch -arm64` prefix, so it must stay unquoted.
+  # shellcheck disable=SC2086
+  $PY -c '
+import sys
+from PIL import Image
+from PIL.ExifTags import TAGS, GPSTAGS
+
+try:
+    img = Image.open(sys.argv[1])
+except Exception as e:
+    sys.stderr.write("exif: cannot open: %s\n" % e)
+    sys.exit(0)
+
+out = []
+out.append(("image.width", img.width))
+out.append(("image.height", img.height))
+
+raw = getattr(img, "_getexif", lambda: None)() or {}
+want = {"Make": "exif.camera_make", "Model": "exif.camera_model",
+        "LensModel": "exif.lens", "DateTimeOriginal": "exif.taken_at",
+        "Artist": "exif.artist", "Copyright": "exif.copyright",
+        "ImageDescription": "exif.description", "ISOSpeedRatings": "exif.iso",
+        "FNumber": "exif.aperture", "ExposureTime": "exif.exposure"}
+
+def dms(v, ref):
+    # EXIF stores coordinates as degrees/minutes/seconds plus a hemisphere
+    # letter. Decimal degrees is what makes a distance query an index scan.
+    try:
+        d, m, s = [float(x) for x in v]
+    except Exception:
+        return None
+    dec = d + m / 60.0 + s / 3600.0
+    if str(ref).upper() in ("S", "W"):
+        dec = -dec
+    return round(dec, 6)
+
+for tag, val in raw.items():
+    name = TAGS.get(tag)
+    if name == "GPSInfo" and isinstance(val, dict):
+        g = {GPSTAGS.get(k, k): v for k, v in val.items()}
+        lat = dms(g.get("GPSLatitude"), g.get("GPSLatitudeRef", "N"))
+        lon = dms(g.get("GPSLongitude"), g.get("GPSLongitudeRef", "E"))
+        if lat is not None: out.append(("exif.gps_lat", lat))
+        if lon is not None: out.append(("exif.gps_lon", lon))
+        alt = g.get("GPSAltitude")
+        if alt is not None:
+            try: out.append(("exif.altitude", round(float(alt), 2)))
+            except Exception: pass
+    elif name in want and val not in (None, ""):
+        out.append((want[name], str(val).strip()))
+
+for k, v in out:
+    print("%s\t%s" % (k, v))
+' "$F" >> "$META" 2>>"$ERRSINK"
+else
+  note "no exiftool and no python3 with Pillow — install exiftool or pip install Pillow"
+fi
+
+# Any human-written description becomes searchable text.
+grep -E '^exif\.(description|artist|copyright)' "$META" 2>/dev/null | cut -f2-
+exit 0

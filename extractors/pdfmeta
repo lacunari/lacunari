@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# extractors/pdfmeta — text AND the document's own metadata.
+set -u
+F="${1:-}"; [ -f "$F" ] || exit 0
+META="${LAC_META_FILE:-/dev/null}"
+
+if command -v pdfinfo >/dev/null 2>&1; then
+  pdfinfo "$F" 2>/dev/null | while IFS= read -r line; do
+    k="${line%%:*}"; v="${line#*:}"
+    v="$(printf '%s' "$v" | sed 's/^ *//;s/ *$//')"
+    [ -z "$v" ] && continue
+    case "$k" in
+      Pages)        printf 'pdf.pages\t%s\n' "$v" ;;
+      Producer)     printf 'pdf.producer\t%s\n' "$v" ;;
+      Creator)      printf 'pdf.creator\t%s\n' "$v" ;;
+      Author)       printf 'pdf.author\t%s\n' "$v" ;;
+      Title)        printf 'pdf.title\t%s\n' "$v" ;;
+      CreationDate) printf 'pdf.created\t%s\n' "$v" ;;
+      "Page size")  printf 'pdf.page_size\t%s\n' "$v" ;;
+      Encrypted)    printf 'pdf.encrypted\t%s\n' "$v" ;;
+    esac
+  done >> "$META"
+fi
+
+if command -v pdftotext >/dev/null 2>&1; then
+  pdftotext -q -enc UTF-8 "$F" - 2>/dev/null | head -c "${LAC_TEXT_CAP:-200000}"
+fi
+exit 0

@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: tests (postgres ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 14 is the oldest we claim to support; 16 is what the compose file ships.
+        postgres: ['14', '16', '17']
+
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the postgres client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+
+      - name: Run the suite
+        env:
+          # The suite creates its own databases and roles under this connection.
+          LAC_TEST_DSN: postgres://postgres:postgres@localhost:5432/postgres
+        run: tests/run-all.sh
+
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Repo hygiene (YAML, permissions, doc links)
+        # Runs without a database. Catches the class of error that produces a
+        # zero-job CI run with no usable log.
+        run: pip install pyyaml && tests/run-all.sh repo
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Lint every shell script
+        run: |
+          # Files whose FIRST line is a bash shebang. Matching the shebang
+          # anywhere also picks up markdown that shows a script in a code
+          # fence, and shellcheck then fails on the prose.
+          mapfile -t files < <(
+            find . -type f -not -path './.git/*' -not -path './_live-snapshot/*' \
+              -exec awk 'FNR==1 && /^#!.*bash/ {print FILENAME; nextfile}' {} +
+          )
+          printf '%s\n' "${files[@]}"
+          shellcheck --severity=warning "${files[@]}"
+
+  mcp:
+    name: mcp server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install from wheels only
+        # --only-binary catches the class of breakage that shipped once already:
+        # a dependency with no wheel, which fails on machines without a compiler.
+        # Quoted: the ":all:" argument would otherwise read as a YAML mapping.
+        run: "pip install --only-binary=:all: ./mcp"
+      - name: Import and count tools
+        run: |
+          python - <<'PY'
+          from lacunari_mcp.server import mcp
+          import asyncio
+          tools = asyncio.run(mcp.list_tools())
+          print(f"{len(tools)} tools registered")
+          assert len(tools) >= 17, f"expected >=17 tools, got {len(tools)}"
+          PY

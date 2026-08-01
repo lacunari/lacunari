@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# planners/llm — decompose a goal node with whatever model you already use.
+#
+#   export LAC_LLM_CMD='claude -p'
+#   export LAC_LLM_CMD='ollama run llama3'
+#   export LAC_LLM_CMD='my-gateway --model gpt-4o'
+#
+# Deliberately model-agnostic: the command reads a prompt on stdin and writes
+# text on stdout. That is the entire integration. No SDK, no vendor, no key
+# handling in this project — your gateway already solved that.
+#
+# What comes back is VALIDATED, not trusted. Malformed subtasks are dropped
+# rather than filed, because a planner that files garbage is worse than one that
+# files nothing: garbage gets claimed, costs money and wastes a person.
+set -u
+
+CTX="$(cat)"
+CMD="${LAC_LLM_CMD:-}"
+[ -z "$CMD" ] && {
+  echo "planners/llm: set LAC_LLM_CMD (e.g. 'claude -p', 'ollama run llama3')" >&2
+  exit 2; }
+
+PY=""
+for p in python3 /usr/bin/python3; do command -v "$p" >/dev/null 2>&1 && { PY="$p"; break; }; done
+[ -z "$PY" ] && exit 2
+
+PROMPTSRC="$(mktemp)"; OUT="$(mktemp)"; VALID="$(mktemp)"
+trap 'rm -f "$PROMPTSRC" "$OUT" "$VALID"' EXIT
+
+cat > "$PROMPTSRC" <<'PYEOF'
+import json, sys
+ctx = sys.stdin.read()
+try:
+    c = json.loads(ctx)
+except Exception:
+    c = {}
+goal = c.get("goal") or {}
+node = c.get("node") or {}
+remaining = (c.get("max_depth") or 4) - (c.get("depth") or 0)
+
+print("""You are decomposing one node of a goal tree for a research fleet.
+
+Return ONLY a JSON object, no prose, no code fence:
+{"atomic": false, "subtasks": [
+  {"title": "...", "detail": "...", "priority": 1-5,
+   "atomic": true|false, "est_minutes": 60, "requires": ["capability"]}
+]}
+
+Rules:
+- Between 2 and 8 subtasks. Fewer good ones beats more.
+- Each must be independently claimable by someone who cannot see this prompt,
+  so put the specifics in `detail`, not in shared context.
+- `atomic: true` means it IS the work, not a further question to break down.
+- %d level(s) of decomposition remain. At the last level everything must be
+  atomic, or the tree ends in questions nobody can action.
+- Ground every subtask in the CONTEXT below. Do not invent sources, documents
+  or facts that are not there. A gap in the context is a task to go and look,
+  not a licence to guess.
+- If this node is already atomic work, return {"atomic": true, "subtasks": []}.
+
+GOAL: %s
+SUCCESS CRITERIA: %s
+
+NODE TO DECOMPOSE: %s
+%s
+
+CONTEXT (what the archive currently holds):
+%s""" % (
+  remaining,
+  goal.get("title", "(untitled)"),
+  "; ".join(goal.get("criteria") or ["(none recorded)"]),
+  node.get("title", "(untitled)"),
+  node.get("detail") or "",
+  json.dumps({k: v for k, v in c.items() if k in
+              ("web", "ancestors", "siblings", "findings", "budget")}, indent=2)[:12000],
+))
+PYEOF
+
+printf '%s' "$CTX" | "$PY" "$PROMPTSRC" | eval "$CMD" > "$OUT" 2>/dev/null || {
+  echo "planners/llm: '$CMD' failed" >&2; exit 2; }
+
+cat > "$VALID" <<'PYEOF'
+import json, re, sys
+
+raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+
+# Models fence JSON, prepend "Here is", or append a summary. Take the outermost
+# balanced object rather than demanding they behaved.
+obj = None
+try:
+    obj = json.loads(raw)
+except Exception:
+    m = re.search(r"\{.*\}", raw, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+        except Exception:
+            obj = None
+if not isinstance(obj, dict):
+    sys.stderr.write("planners/llm: no JSON object in the reply\n")
+    sys.exit(2)
+
+if obj.get("atomic") is True:
+    print(json.dumps({"atomic": True, "subtasks": []}))
+    sys.exit(0)
+
+clean, dropped = [], 0
+for s in (obj.get("subtasks") or [])[:12]:
+    if not isinstance(s, dict):
+        dropped += 1; continue
+    title = str(s.get("title") or "").strip()
+    if not 3 <= len(title) <= 180:
+        dropped += 1; continue
+    try:
+        pri = int(s.get("priority", 3))
+    except Exception:
+        pri = 3
+    try:
+        mins = int(s.get("est_minutes", 60))
+    except Exception:
+        mins = 60
+    req = s.get("requires") or []
+    if not isinstance(req, list):
+        req = []
+    clean.append({
+        "title": title,
+        "detail": str(s.get("detail") or "")[:900],
+        "priority": min(max(pri, 1), 5),
+        "atomic": bool(s.get("atomic", False)),
+        "est_minutes": min(max(mins, 1), 100000),
+        "requires": [str(r)[:60] for r in req[:8]],
+    })
+if dropped:
+    sys.stderr.write("planners/llm: dropped %d malformed subtask(s)\n" % dropped)
+if not clean:
+    sys.stderr.write("planners/llm: nothing usable came back\n")
+    sys.exit(2)
+print(json.dumps({"atomic": False, "subtasks": clean}))
+PYEOF
+
+exec "$PY" "$VALID" "$OUT"

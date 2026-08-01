@@ -1,0 +1,64 @@
+# default.rules — the base policy.
+#
+# The Autonomy Charter (../AUTONOMY-CHARTER.md) encoded as machine rules: every action is
+# either ACT (allow) or ALWAYS-ASK (require-approval), with a bias to action and a
+# fail-safe ASK for anything unrecognised.
+#
+# Drop your own <name>.rules alongside this file to add policy. Policies STACK and the
+# MOST-RESTRICTIVE verdict wins, so your file can tighten these defaults but never loosen
+# them. Edit this file if you disagree with the defaults themselves — it is yours.
+#
+# FORMAT:  <action-glob>   <decision>          # optional comment
+#   decision ∈ allow | require-approval | deny   (synonyms: act / ask / deny)
+#   globs are shell-style (*, ?, [..]); matching is case-insensitive
+#   rules are read top-to-bottom, FIRST match wins WITHIN this file
+#   → put specific rules ABOVE the catch-all
+#
+# The Charter's third tier — "ACT, then report" (reversible, medium-risk) — is ALLOW at the
+# gate; the "then report" duty is a soft obligation the fleet tracks, not a blocker. The gate
+# is deliberately 3-state (allow / require-approval / deny) to stay simple and composable.
+
+# ── ACT — no ask (routine work; the fleet's bias-to-action lane) ──────────────
+bug-fix*              allow
+deploy-fix*           allow            # deploying a FIX
+deploy-hotfix*        allow
+diagnos*              allow            # diagnose / diagnostics
+verif*                allow            # verify / verification
+dashboard*            allow            # dashboards
+approved-batch-post*  allow            # posting from a founder-APPROVED batch
+internal-coord*       allow            # internal coordination
+coordinate*           allow
+content-gen*          allow            # content generation
+
+# ── ACT, then report (reversible, medium-risk → allowed at the gate) ──────────
+prod-deploy*          allow            # significant prod deploy (reversible)
+send-approved-mail*   allow            # mail from a founder-reviewed batch
+
+# ── ALWAYS ASK a founder first (money · irreversible · security · first-public)
+money-*               require-approval
+payment*              require-approval
+purchase*             require-approval
+transfer*             require-approval
+*-transfer            require-approval
+spend*                require-approval
+stripe*               require-approval
+billing*              require-approval
+refund*               require-approval
+delete*               require-approval
+deletion*             require-approval
+*-delete              require-approval
+hard-delete*          require-approval
+drop-*                require-approval  # e.g. drop-table / drop-database
+irreversible*         require-approval
+account-*             require-approval  # account / access changes
+access-*              require-approval
+security-*            require-approval
+permission*           require-approval
+grant-*               require-approval  # granting access / sharing
+first-public-*        require-approval  # FIRST action on a NEW public channel or brand
+new-channel*          require-approval
+new-brand*            require-approval
+public-unreviewed*    require-approval  # anything public + unreviewed
+
+# ── Fail-safe: anything not named above → ASK ("when genuinely unsure, ASK") ──
+*                     require-approval

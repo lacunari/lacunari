@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# cwho — presence: who has been active on the bus, and what they are.
+#   cwho [minutes]      lookback window, default 60
+#
+# Presence comes from bus activity; the role/lane column is looked up in the
+# identity registry (lac_agents) — register an agent with `cagent` and it
+# shows up here. A sender with no registry row is listed as "(unregistered)".
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+MINS="${1:-60}"
+if [ "${LAC_JSON:-0}" = 1 ]; then
+  lac_is_int "$MINS" || MINS=60
+  sqj "SELECT * FROM lac_v_presence WHERE idle_minutes <= :mins ORDER BY idle_minutes" -v mins="$MINS" \
+    || echo '[]  (lac_v_presence missing — run: psql "$LAC_DSN" -f schema/views.sql)' >&2
+  exit 0
+fi
+lac_is_int "$MINS" || { echo "usage: cwho [minutes]" >&2; exit 1; }
+
+NOW="$(sq1 "SELECT extract(epoch from now())::bigint;")" || exit 1
+ROWS="$(sq1 "
+  SELECT b.sender
+      || '|' || extract(epoch from max(b.at))::bigint
+      || '|' || count(*)
+      || '|' || (SELECT channel FROM lac_messages x WHERE x.sender = b.sender ORDER BY id DESC LIMIT 1)
+      || '|' || COALESCE(
+                  (SELECT a.role || COALESCE(' · ' || array_to_string(a.permissions, ','), '')
+                     || COALESCE(' (' || a.owner_user || ')', '')
+                     FROM lac_agents a WHERE a.agent_name = b.sender),
+                  '(unregistered)')
+    FROM lac_messages b
+   WHERE b.at > now() - (:'mins' || ' min')::interval
+   GROUP BY b.sender
+   ORDER BY max(b.at) DESC;" -v mins="$MINS")" || exit 1
+
+printf "\n  LACUNARI PRESENCE  (active in last %s min)\n" "$MINS"
+printf "  %-19s %-8s %-5s %-10s %s\n" "AGENT" "LAST" "MSGS" "CHAN" "ROLE · LANES (owner)"
+printf "  %s\n" "----------------------------------------------------------------------------------------"
+[ -z "$ROWS" ] && { echo "  (nobody active in window)"; echo; exit 0; }
+while IFS="|" read -r sender epoch n ch lane; do
+  [ -z "$sender" ] && continue
+  age=$(( NOW - epoch ))
+  if   [ $age -lt 600 ];  then dot="●"; fresh="${age}s"; [ $age -ge 60 ] && fresh="$((age/60))m"
+  elif [ $age -lt 1800 ]; then dot="◐"; fresh="$((age/60))m"
+  else                         dot="○"; fresh="$((age/60))m"; fi
+  printf "  %s %-17s %-8s %-5s #%-9s %s\n" "$dot" "$sender" "$fresh" "$n" "$ch" "$lane"
+done <<< "$ROWS"
+printf "  %s\n" "----------------------------------------------------------------------------------------"
+printf "  ● active <10m   ◐ <30m   ○ older     (window: last %s min; pass N to widen, e.g. cwho 180)\n\n" "$MINS"

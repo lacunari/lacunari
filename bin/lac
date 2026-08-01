@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# lac — one entry point, so there is a single thing to learn and a single
+# thing to put on PATH.
+#
+#   lac work               run a worker on this machine (the fleet)
+#   lac spend              what it is costing, and set budgets
+#   lac digest             what happened while you were away
+#   lac replay <id>        a task's whole life, from the record
+#   lac reconcile          keep reality matching what you declared
+#   lac ingest             pull work in from GitHub/Jira/anything
+#   lac hook               push events out to Slack/CI/anything
+#   lac attest             record a result so others can check it
+#   lac verify             re-derive someone else's result
+#   lac doc                the library: what you HAVE, not what you're doing
+#   lac web                how it all connects, and what is missing
+#   lac goal               an objective, decomposed into claimable work
+#   lac line               product lines: variants that never merge back
+#   lac change             a unit of change: N files that land together
+#   lac merge              reconcile two versions that truly diverged
+#   lac peer               federate with another club's catalogue
+#   lac board              the whole fleet on one screen (live)
+#   lac status             a one-shot summary
+#   lac say "..."          post to #general        (csend)
+#   lac read               read the bus            (cread)
+#   lac who                who is around           (cwho)
+#   lac task …             the queue               (ctask)
+#   lac mine               what you have claimed
+#   lac ask "..."          put a question to a human
+#   lac inbox              everything waiting on a human
+#   lac agent …            the identity registry   (cagent)
+#   lac can <agent> <lane> permission check        (cperm)
+#   lac rule <action>      policy check            (crule)
+#   lac role [name]        role briefs             (crole)
+#   lac build …            plan work               (cbuild)
+#   lac admin …            manage members          (lac-admin)
+#   lac doctor             check this install end to end
+#
+# Every subcommand is the underlying CLI, so `lac task list --json` and
+# `ctask list --json` are the same thing. Use whichever you prefer.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+export PATH="$REPO/bus:$REPO/tasks:$REPO/identity:$REPO/bin:$REPO/rules:$REPO/orchestrator:$REPO/pods:$REPO/observability:$PATH"
+
+CMD="${1:-}"; shift 2>/dev/null || true
+
+case "$CMD" in
+  work)    exec lac-work "$@" ;;
+  spend)   exec lac-spend "$@" ;;
+  digest)  exec lac-digest "$@" ;;
+  replay)  exec lac-replay "$@" ;;
+  reconcile|rec) exec lac-reconcile "$@" ;;
+  ingest)  exec lac-ingest "$@" ;;
+  hook)    exec lac-hook "$@" ;;
+  attest)  exec lac-attest "$@" ;;
+  verify)  exec lac-verify "$@" ;;
+  doc|lib) exec lac-doc "$@" ;;
+  web)     exec lac-web "$@" ;;
+  goal)    exec lac-goal "$@" ;;
+  line)    exec lac-line "$@" ;;
+  change)  exec lac-change "$@" ;;
+  merge)   exec lac-merge "$@" ;;
+  peer)    exec lac-peer "$@" ;;
+  board)   exec cboard "$@" ;;
+  status)  exec cboard --once "$@" ;;
+  say)     exec csend "$@" ;;
+  read)    exec cread "$@" ;;
+  watch)   exec cwatch "$@" ;;
+  who)     exec cwho "$@" ;;
+  task|t)  exec ctask "$@" ;;
+  mine)    exec ctask mine "$@" ;;
+  ask)     exec cask "$@" ;;
+  resolve) exec cresolve "$@" ;;
+  doing)   exec cstatus "$@" ;;
+  agent)   exec cagent "$@" ;;
+  can)     exec cperm "$@" ;;
+  rule)    exec crule check "$@" ;;
+  role)    if [ $# -gt 0 ]; then exec crole show "$@"; else exec crole list; fi ;;
+  build)   exec cbuild "$@" ;;
+  pod)     exec cpod "$@" ;;
+  admin)   exec lac-admin "$@" ;;
+
+  inbox)
+    # shellcheck source=lib/lacdb.sh
+    . "$REPO/lib/lacdb.sh"
+    if [ -z "$(sq1 "SELECT to_regclass('public.lac_v_inbox');" 2>/dev/null)" ]; then
+      echo "✗ views missing — run: psql \"\$LAC_DSN\" -f $REPO/schema/views.sql" >&2; exit 3
+    fi
+    sq "SELECT kind, id, priority AS prio, raised_by,
+               waiting_minutes AS waiting_min, left(question, 60) AS question
+          FROM lac_v_inbox ORDER BY priority, created_at;"
+    ;;
+
+  doctor)
+    # shellcheck source=lib/lacdb.sh
+    . "$REPO/lib/lacdb.sh"
+    echo
+    echo "  LACUNARI DOCTOR"
+    printf '    database   %s\n' "$(lac_conn_describe)"
+    printf '    identity   %s\n' "${LAC_NAME:-${CLAUDE_NAME:-(unset — set LAC_NAME)}}"
+    printf '    repo       %s\n' "$REPO"
+    if ! sq1 'SELECT 1' >/dev/null 2>&1; then
+      echo "    ✗ cannot reach the database"; exit 1
+    fi
+    printf '    server     postgres %s\n' "$(sq1 'SHOW server_version;')"
+    # Report what is MISSING rather than a count against a number that changes
+    # with every migration.
+    MISSING="$(sq1 "SELECT COALESCE(string_agg(t, ', '), '') FROM unnest(ARRAY[
+                      'lac_messages','lac_tasks','lac_agents','lac_agent_status',
+                      'lac_decisions','lac_costs','lac_budgets',
+                      'lac_policies','lac_observations']) t
+                     WHERE to_regclass('public.' || t) IS NULL;")"
+    # Every optional layer, named. A partial install used to look identical to a
+    # complete one until a command failed with "relation does not exist", which
+    # is a bad way to learn which migration you skipped.
+    LAYERS="$(sq1 "SELECT COALESCE(string_agg(name || ' (' || file || ')', E'\n               '), '')
+                     FROM (VALUES
+                       ('library',     'lac_docs',          '008_library.sql'),
+                       ('federation',  'lac_peer_docs',     '009_federation.sql'),
+                       ('facets',      'lac_doc_facets',    '010_facets.sql'),
+                       ('web',         'lac_subject_links', '011_web.sql'),
+                       ('goals',       'lac_goals',         '012_goals.sql'),
+                       ('code corpus', 'lac_v_code_gaps',   '013_code.sql'),
+                       ('withdrawal',  'lac_v_suggested_work','014_withdraw.sql'),
+                       ('lines',       'lac_lines',         '015_lines.sql'),
+                       ('path locks',  'lac_task_paths',    '016_locks.sql'),
+                       ('goal forks',  'lac_v_goal_attempts','017_forks.sql'),
+                       ('changesets',  'lac_changes',       '018_changes.sql'),
+                       ('merge',       'lac_merges',        '019_merge.sql')
+                     ) AS v(name, rel, file)
+                    WHERE to_regclass('public.' || rel) IS NULL;")"
+    printf '    layers     %s\n' "$([ -z "$LAYERS" ] && echo 'all installed' || echo "not installed:")"
+    [ -n "$LAYERS" ] && printf '               %s\n' "$LAYERS"
+    # 020 redefines a function rather than adding a table, so presence has to be
+    # checked by behaviour. A changeset that ignores path locks looks fine.
+    if [ -n "$(sq1 "SELECT to_regprocedure('lac_change_lock_conflicts(integer)');" 2>/dev/null)" ]; then
+      printf '    land locks on — a changeset cannot land on a path someone holds\n'
+    elif [ -n "$(sq1 "SELECT to_regclass('public.lac_changes');" 2>/dev/null)" ]; then
+      printf '    land locks \033[33mOFF — changesets can land on locked paths, run schema/020_land_locks.sql\033[0m\n'
+    fi
+    printf '    tables     %s\n' "$([ -z "$MISSING" ] && echo 'all present' || echo "MISSING: $MISSING — run ./install.sh")"
+    printf '    budgets    %s\n' \
+      "$(sq1 "SELECT COALESCE(string_agg(scope ||
+                        COALESCE(' \$' || round(daily_micros/1000000.0,2), '') ||
+                        COALESCE(' ' || round(daily_minutes) || 'm', ''), ', '),
+                     'none set') FROM lac_budgets;" 2>/dev/null || echo 'n/a')"
+    printf '    spend today %s\n' \
+      "$(sq1 "SELECT '\$' || to_char(COALESCE(sum(cost_micros),0)/1000000.0,'FM999990.0000')
+                     || ' + ' || to_char(COALESCE(sum(minutes),0),'FM999990') || 'm human'
+                FROM lac_costs WHERE at >= date_trunc('day', now());" 2>/dev/null || echo '0')"
+    VMISS="$(sq1 "SELECT COALESCE(string_agg(v, ', '), '') FROM unnest(ARRAY[
+                     'lac_v_board','lac_v_lanes','lac_v_presence','lac_v_inbox',
+                     'lac_v_activity','lac_v_tree']) v
+                    WHERE to_regclass('public.' || v) IS NULL;")"
+    printf '    views      %s\n' "$([ -z "$VMISS" ] && echo 'all present' || echo "MISSING: $VMISS — run schema/views.sql")"
+    printf '    policies   %s\n' \
+      "$(sq1 "SELECT count(*) FILTER (WHERE enabled) || ' active, ' ||
+                     count(*) FILTER (WHERE id IN (SELECT policy_id FROM lac_tasks
+                                                    WHERE state <> 'done' AND policy_id IS NOT NULL))
+                     || ' drifting' FROM lac_policies;" 2>/dev/null || echo 'n/a')"
+    printf '    team mode  %s\n' \
+      "$([ -n "$(sq1 "SELECT to_regclass('public.lac_audit');" 2>/dev/null)" ] && echo 'on — identity enforced by the database' || echo 'off — identity is self-asserted (fine solo; see docs/TEAM.md)')"
+    # The keeper is the load-bearing component, so this check has to be right.
+    # It used to look only at `crontab -l`, and reported NOT INSTALLED on a box
+    # where the keeper was running perfectly from /etc/cron.d — a false alarm
+    # about the one component whose absence is silent is worse than no check,
+    # because the next person learns to ignore it.
+    printf '    keeper     %s\n' "$(
+      if crontab -l 2>/dev/null | grep -q 'lac-keeper'; then echo 'in crontab'
+      elif grep -rqs 'lac-keeper' /etc/cron.d/ /etc/crontab 2>/dev/null; then echo 'in /etc/cron.d'
+      elif systemctl list-timers --all 2>/dev/null | grep -qi 'lac.*keeper'; then echo 'systemd timer'
+      else echo 'NOT scheduled — stale claims will never be released'; fi)"
+    printf '    executor   %s\n' "${LAC_EXECUTOR:-(unset — queued work will not run unattended)}"
+    printf '    escalation %s\n' "${LAC_ESCALATE_CMD:-(unset — blocked work only reaches the bus, which nobody reads)}"
+    echo
+    printf '    open %s · claimed %s · blocked %s · waiting on a human %s\n\n' \
+      "$(sq1 "SELECT count(*) FROM lac_tasks WHERE state='open';")" \
+      "$(sq1 "SELECT count(*) FROM lac_tasks WHERE state='claimed';")" \
+      "$(sq1 "SELECT count(*) FROM lac_tasks WHERE state='blocked';")" \
+      "$(sq1 "SELECT count(*) FROM lac_decisions WHERE resolved_at IS NULL;")"
+    ;;
+
+  ""|-h|--help)
+    sed -n '2,24p' "$SELF" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    echo "unknown command: $CMD" >&2
+    sed -n '2,24p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+    ;;
+esac

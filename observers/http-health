@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Does this URL answer with the status it should?
+#   observers/http-health <url> [expected-status] [max-seconds]
+set -u
+URL="${1:-${LAC_COMPONENT:-}}"; WANT="${2:-200}"; MAXT="${3:-10}"
+[ -z "$URL" ] && { echo "no url given"; exit 2; }
+command -v curl >/dev/null 2>&1 || { echo "curl not installed"; exit 2; }
+
+OUT="$(curl -sS -o /dev/null -m "$MAXT" -w '%{http_code} %{time_total}' "$URL" 2>&1)" || {
+  # A connection failure is genuinely unknown: the service may be down, or this
+  # machine may simply have no route to it. Raising work for a local network
+  # blip is how a maintenance queue becomes noise.
+  echo "could not reach $URL: $OUT"; exit 2; }
+
+CODE="${OUT%% *}"; SECS="${OUT##* }"
+[ "$CODE" = "$WANT" ] && exit 0
+echo "$URL returned $CODE (expected $WANT) in ${SECS}s"
+exit 1

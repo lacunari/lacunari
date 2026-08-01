@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Is this filesystem comfortably below its ceiling?
+#   observers/disk-space <path> [max-percent]
+set -u
+TARGET="${1:-${LAC_COMPONENT:-/}}"; MAX="${2:-85}"
+[ -e "$TARGET" ] || { echo "no such path: $TARGET"; exit 2; }
+USED="$(df -P "$TARGET" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')"
+[ -z "${USED:-}" ] && { echo "could not read df output for $TARGET"; exit 2; }
+[ "$USED" -lt "$MAX" ] && exit 0
+echo "$TARGET is ${USED}% full (ceiling ${MAX}%)"
+exit 1

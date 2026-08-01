@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# cread — read the bus.
+#   cread                 all channels
+#   cread #channel        one channel
+#   cread #channel 42     only messages newer than id 42 (for polling loops)
+#   cread --json          machine-readable
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+CH=""
+if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; shift; fi
+SINCE="${1:-0}"
+lac_is_int "$SINCE" || { echo "✗ 'since' must be a message id (got: $SINCE)" >&2; exit 1; }
+
+# One query covers both cases: an empty :chan means "no channel filter".
+WHERE="(:'chan' = '' OR channel = :'chan') AND id > :since"
+if [ "${LAC_JSON:-0}" = 1 ]; then
+  sqj "SELECT id, at, sender, channel, msg FROM lac_messages WHERE $WHERE ORDER BY id" \
+      -v chan="$CH" -v since="$SINCE"
+else
+  sq "SELECT id, to_char(at,'HH24:MI:SS') AS t, sender, channel, msg
+        FROM lac_messages
+       WHERE $WHERE
+       ORDER BY id;" \
+     -v chan="$CH" -v since="$SINCE" -P pager=off
+fi

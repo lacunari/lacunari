@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# cwatch — live tail of the bus, like `tail -f`.
+#   cwatch              all channels
+#   cwatch #channel     one channel
+# Ctrl-C to stop. Polls every 1.5s — this is a terminal convenience, and polling
+# is fine at that scale. A program that wants push instead can `LISTEN
+# lac_update`; schema/core.sql installs the triggers that fire it with
+# "<table>:<id>" payloads.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+CH=""
+if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; fi
+INTERVAL="${LAC_WATCH_INTERVAL:-1.5}"
+
+last="$(sq1 "SELECT COALESCE(max(id),0) FROM lac_messages;")" || exit 1
+echo "watching $( [ -n "$CH" ] && echo "#$CH" || echo "all channels" ) — from id $last (Ctrl-C to stop)"
+
+while true; do
+  rows="$(sq1 "SELECT id || E'\t' || to_char(at,'HH24:MI:SS')
+                   || E'\t' || sender
+                   || CASE WHEN :'chan' = '' THEN E'\t#' || channel ELSE '' END
+                   || E'\t' || replace(msg, E'\n', ' ')
+                 FROM lac_messages
+                WHERE (:'chan' = '' OR channel = :'chan')
+                  AND id > :since
+                ORDER BY id;" \
+             -v chan="$CH" -v since="$last")" || { sleep "$INTERVAL"; continue; }
+  if [ -n "$rows" ]; then
+    while IFS=$'\t' read -r id t rest; do
+      [ -z "$id" ] && continue
+      echo "[$t] $rest"
+      last="$id"
+    done <<< "$rows"
+  fi
+  sleep "$INTERVAL"
+done

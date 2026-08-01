@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# lac-attest — record a result so someone else can check it.
+#
+#   lac attest <task> --output results.csv --claim "scored the 3 candidate windows"
+#   lac attest <task> --output out.json --method "./score.py data.csv" \
+#                       --inputs data.csv --exact
+#   lac attest <task> --stdin --claim "..."     < some-output
+#
+#   lac attest show <task|hash>       what was claimed, and who has checked it
+#   lac attest lineage <hash>         what this was derived from
+#   lac attest get <hash> [> file]    the bytes back out
+#
+# ── exact vs recorded ────────────────────────────────────────────────────────
+# --exact says the method is DETERMINISTIC: run it again on the same inputs and
+# you get the same bytes. `lac verify` will actually re-run it and compare.
+#
+# Without --exact the attestation is 'recorded': the output is pinned and cannot
+# be edited afterwards, but nobody is claiming a re-run would reproduce it. A
+# model call is almost always this. Marking a sampled model output --exact would
+# make verification fail for an honest reason, which is worse than not claiming
+# it — so the default is the modest one.
+#
+# ── what a hash does and does not prove ──────────────────────────────────────
+# It proves the bytes are unchanged. It does not prove they are correct, and it
+# does not prove the method was followed. Only re-derivation by someone else
+# does that, which is why `lac verify` exists and why the count of independent
+# confirmations is the number worth looking at.
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+lac_parse_flags "$@"
+set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
+
+[ -n "$(sq1 "SELECT to_regclass('public.lac_attestations');" 2>/dev/null)" ] || {
+  echo "✗ provenance is not installed. Apply once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f schema/007_provenance.sql" >&2; exit 3; }
+
+# One hashing implementation, whichever tool the machine has. Both emit the hash
+# as the first field, so the caller never has to care which one ran.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@" | awk '{print $1}'
+  elif command -v shasum   >/dev/null 2>&1; then shasum -a 256 "$@" | awk '{print $1}'
+  else echo "✗ neither sha256sum nor shasum is available" >&2; return 3
+  fi
+}
+
+MAX_INLINE="${LAC_MAX_INLINE:-1048576}"   # 1 MiB; larger artefacts are stored by URI
+
+case "${1:-}" in
+  show)
+    WHAT="${2:-}"
+    [ -z "$WHAT" ] && { echo 'usage: lac attest show <task-id|hash>' >&2; exit 1; }
+    if [ "${LAC_JSON:-0}" = 1 ]; then
+      sqj "SELECT * FROM lac_v_provenance
+            WHERE task_id::text = :'w' OR output_hash LIKE :'w' || '%' ORDER BY at" -v w="$WHAT"
+      exit 0
+    fi
+    sq "SELECT id, short_hash, kind, agent, left(claim, 44) AS claim,
+               checks, independent_confirmations AS confirmed, standing,
+               to_char(at,'MM-DD HH24:MI') AS at
+          FROM lac_v_provenance
+         WHERE task_id::text = :'w' OR output_hash LIKE :'w' || '%'
+         ORDER BY at;" -v w="$WHAT"
+    exit 0 ;;
+
+  lineage)
+    HASH="${2:-}"
+    [ -z "$HASH" ] && { echo 'usage: lac attest lineage <hash>' >&2; exit 1; }
+    FULL="$(sq1 "SELECT hash FROM lac_artifacts WHERE hash LIKE :'h' || '%' LIMIT 1;" -v h="$HASH")"
+    [ -z "$FULL" ] && { echo "✗ no artefact starting $HASH" >&2; exit 1; }
+    sq "SELECT depth, left(hash,12) AS hash, agent, left(claim,48) AS claim, task_id
+          FROM lac_lineage(:'h') ORDER BY depth, hash;" -v h="$FULL"
+    exit 0 ;;
+
+  get)
+    HASH="${2:-}"
+    [ -z "$HASH" ] && { echo 'usage: lac attest get <hash>' >&2; exit 1; }
+    ROW="$(sq1 "SELECT hash || E'\037' || COALESCE(uri,'') FROM lac_artifacts
+                 WHERE hash LIKE :'h' || '%' LIMIT 1;" -v h="$HASH")"
+    [ -z "$ROW" ] && { echo "✗ no artefact starting $HASH" >&2; exit 1; }
+    FULL="${ROW%%$'\037'*}"; URI="${ROW#*$'\037'}"
+    if [ -n "$URI" ]; then
+      echo "stored externally: $URI" >&2
+      exit 0
+    fi
+    # decode() gives back the exact bytes that were hashed.
+    sq1 "SELECT encode(content, 'base64') FROM lac_artifacts WHERE hash = :'h';" -v h="$FULL" \
+      | tr -d '\n' | base64 --decode
+    exit 0 ;;
+esac
+
+# ── record ───────────────────────────────────────────────────────────────────
+TASK="${1:-}"; shift 2>/dev/null || true
+OUTPUT=""; CLAIM=""; METHOD=""; INPUTS=""; KIND="recorded"; URI=""; MEDIA=""
+FROM_STDIN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output)  OUTPUT="${2:-}"; shift 2 ;;
+    --stdin)   FROM_STDIN=1; shift ;;
+    --claim)   CLAIM="${2:-}"; shift 2 ;;
+    --method)  METHOD="${2:-}"; shift 2 ;;
+    --inputs)  INPUTS="${2:-}"; shift 2 ;;
+    --uri)     URI="${2:-}"; shift 2 ;;
+    --media)   MEDIA="${2:-}"; shift 2 ;;
+    --exact)   KIND="exact"; shift ;;
+    -h|--help) sed -n '2,32p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+lac_is_int "${TASK:-}" || { echo 'usage: lac attest <task-id> --output <file> --claim "..."' >&2; exit 1; }
+[ -n "$(sq1 "SELECT 1 FROM lac_tasks WHERE id = :id;" -v id="$TASK")" ] \
+  || { echo "✗ no task #$TASK" >&2; exit 1; }
+lac_need_name || exit 3
+
+if [ "$KIND" = "exact" ] && [ -z "$METHOD" ]; then
+  echo "✗ --exact promises the result is re-derivable, so it needs --method" >&2
+  echo "  (without a method there is nothing for anyone to re-run)" >&2
+  exit 1
+fi
+
+TMP="$(mktemp)"; trap 'rm -f "$TMP"' EXIT
+if [ "$FROM_STDIN" = 1 ]; then
+  cat > "$TMP"
+elif [ -n "$OUTPUT" ]; then
+  [ -f "$OUTPUT" ] || { echo "✗ no such file: $OUTPUT" >&2; exit 1; }
+  cp "$OUTPUT" "$TMP"
+else
+  echo "✗ give me the output: --output <file> or --stdin" >&2; exit 1
+fi
+
+SIZE="$(wc -c < "$TMP" | tr -d ' ')"
+[ "$SIZE" = "0" ] && { echo "✗ the output is empty — nothing to attest to" >&2; exit 1; }
+HASH="$(sha256_of "$TMP")" || exit 3
+[ -z "$MEDIA" ] && MEDIA="$(file --mime-type -b "$TMP" 2>/dev/null || echo text/plain)"
+[ -z "$CLAIM" ] && CLAIM="$(sq1 "SELECT title FROM lac_tasks WHERE id = :id;" -v id="$TASK")"
+
+# Hash the declared inputs too, so "derived from" is a claim about bytes rather
+# than about filenames that may since have changed.
+IN_HASHES=""
+if [ -n "$INPUTS" ]; then
+  IFS=',' read -r -a IN_FILES <<< "$INPUTS"
+  for f in "${IN_FILES[@]}"; do
+    f="$(echo "$f" | xargs)"
+    if [ -f "$f" ]; then
+      IH="$(sha256_of "$f")"
+    elif [[ "$f" =~ ^[0-9a-f]{8,64}$ ]]; then
+      IH="$(sq1 "SELECT hash FROM lac_artifacts WHERE hash LIKE :'h' || '%' LIMIT 1;" -v h="$f")"
+      [ -z "$IH" ] && { echo "✗ input '$f' is neither a file nor a known artefact hash" >&2; exit 1; }
+    else
+      echo "✗ input not found: $f" >&2; exit 1
+    fi
+    IN_HASHES="${IN_HASHES:+$IN_HASHES,}$IH"
+  done
+fi
+
+# Store the artefact. Same bytes, same hash: re-attesting an identical output is
+# a no-op on the artefact and simply adds another attestation pointing at it.
+if [ -n "$URI" ] || [ "$SIZE" -gt "$MAX_INLINE" ]; then
+  [ -z "$URI" ] && {
+    echo "✗ that output is ${SIZE} bytes, over the ${MAX_INLINE} inline limit." >&2
+    echo "  Put it where you keep large files and pass --uri, or raise LAC_MAX_INLINE." >&2
+    exit 1; }
+  sq1 "INSERT INTO lac_artifacts(hash, size_bytes, media_type, uri, created_by)
+       VALUES (:'h', :sz, :'mt', :'uri', :'by') ON CONFLICT (hash) DO NOTHING;" \
+      -v h="$HASH" -v sz="$SIZE" -v mt="$MEDIA" -v uri="$URI" -v by="$LAC_NAME" >/dev/null || exit 1
+else
+  B64="$(base64 < "$TMP" | tr -d '\n')"
+  sq1 "INSERT INTO lac_artifacts(hash, size_bytes, media_type, content, created_by)
+       VALUES (:'h', :sz, :'mt', decode(:'b64','base64'), :'by')
+       ON CONFLICT (hash) DO NOTHING;" \
+      -v h="$HASH" -v sz="$SIZE" -v mt="$MEDIA" -v b64="$B64" -v by="$LAC_NAME" >/dev/null || exit 1
+fi
+
+# Sign the canonical form when a key is configured, so the claim cannot be
+# altered later without detection.
+SIG=""
+if [ -n "${LAC_ATTEST_KEY:-}" ]; then
+  SIG="$(printf '%s|%s|%s|%s|%s' "$TASK" "$LAC_NAME" "$HASH" "$IN_HASHES" "$METHOD" \
+        | openssl dgst -sha256 -hmac "$LAC_ATTEST_KEY" 2>/dev/null | sed 's/^.*= *//')"
+fi
+
+ENV_JSON="$(printf '{"host":"%s","tool":"lac-attest"%s}' \
+  "$(hostname 2>/dev/null || echo unknown)" \
+  "${LAC_ATTEST_ENV:+,$LAC_ATTEST_ENV}")"
+
+AID="$(sq1 "INSERT INTO lac_attestations(task_id, agent, claim, output_hash,
+                                           input_hashes, method, environment, kind, signature)
+            VALUES (:t, :'a', :'c', :'h',
+                    (SELECT COALESCE(array_agg(btrim(x)),'{}')
+                       FROM unnest(string_to_array(:'ins', ',')) x WHERE btrim(x) <> ''),
+                    NULLIF(:'m',''), :'env'::jsonb, :'k', NULLIF(:'sig',''))
+            RETURNING id;" \
+           -v t="$TASK" -v a="$LAC_NAME" -v c="$CLAIM" -v h="$HASH" \
+           -v ins="$IN_HASHES" -v m="$METHOD" -v env="$ENV_JSON" -v k="$KIND" -v sig="$SIG")" || exit 1
+
+printf '✓ attestation #%s on task #%s\n' "$AID" "$TASK"
+printf '  output   %s  (%s bytes, %s)\n' "${HASH:0:16}…" "$SIZE" "$MEDIA"
+[ -n "$IN_HASHES" ] && printf '  derived  from %s input(s)\n' "$(printf '%s' "$IN_HASHES" | tr ',' '\n' | grep -c .)"
+[ -n "$SIG" ] && printf '  signed   yes\n'
+if [ "$KIND" = "exact" ]; then
+  printf '  kind     exact — anyone can check it:  lac verify %s\n' "$AID"
+else
+  printf '  kind     recorded — pinned and unalterable, but not re-derivable\n'
+  printf '           (add --method and --exact if the method is deterministic)\n'
+fi

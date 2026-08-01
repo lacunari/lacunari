@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# cresolve — answer an open decision so the agent waiting on it can proceed.
+#   cresolve <id> ["the answer"]
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+ID="${1:-}"; ANSWER="${2:-}"
+lac_is_int "$ID" || { echo 'usage: cresolve <id> ["the answer"]' >&2; exit 1; }
+lac_need_name || exit 3
+
+OUT="$(sq1 "UPDATE lac_decisions
+               SET resolved_at = now(), resolved_by = :'a', updated_at = now(),
+                   answer = NULLIF(:'ans','')
+             WHERE id = :id AND resolved_at IS NULL
+         RETURNING id;" -v a="$LAC_NAME" -v id="$ID" -v ans="$ANSWER")"
+[ -n "$OUT" ] && echo "✓ resolved #$ID${ANSWER:+: $ANSWER}" \
+  || { echo "✗ #$ID is already resolved or does not exist" >&2; exit 1; }

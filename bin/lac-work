@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# lac-work — a persistent worker. Run one on every machine you want doing work.
+#
+#   lac work --lanes backend,review --concurrency 3
+#   lac work --lanes auto --once            # drain what's ready, then exit
+#
+# This is what turns the queue from a list into a workforce. It claims work it is
+# allowed and able to do, runs it through your executor, heartbeats while the job
+# runs, and puts the claim back if it dies.
+#
+# ── What it guarantees ───────────────────────────────────────────────────────
+#   * A claim is heartbeat for as long as the job runs, so the keeper never
+#     reaps live work — the failure that makes naive workers lose tasks.
+#   * On SIGINT/SIGTERM it stops taking new work, waits for jobs in flight, and
+#     RELEASES anything unfinished. Ctrl-C never strands a task.
+#   * If it is killed outright (SIGKILL, power loss) the heartbeat stops and the
+#     keeper releases the claim after the lease. Nothing is lost either way.
+#   * It respects dependencies, capabilities, permissions and budgets, because
+#     claiming goes through lac_claimable().
+#
+# ── Options ──────────────────────────────────────────────────────────────────
+#   --lanes a,b        lanes to work                (default: $LAC_WORK_LANES or 'auto')
+#   --concurrency N    jobs at once                 (default: 1)
+#   --once             drain what is ready, exit    (default: run forever)
+#   --max N            stop after N tasks
+#   --idle-exit N      exit after N seconds idle    (default: never)
+#   --dry-run          show what it would claim, claim nothing
+#
+# ── Environment ──────────────────────────────────────────────────────────────
+#   LAC_EXECUTOR     required — the program that does the work
+#   LAC_NAME         this worker's identity
+#   LAC_TASK_TIMEOUT seconds before a job is killed (default: 900)
+#   LAC_POLL_SEC     idle poll interval (default: 5; it also wakes on NOTIFY)
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$REPO/lib/lacdb.sh}"
+export PATH="$REPO/tasks:$REPO/bus:$REPO/identity:$REPO/bin:$PATH"
+
+LANES="${LAC_WORK_LANES:-auto}"
+CONCURRENCY=1
+ONCE=0
+MAX=0
+IDLE_EXIT=0
+DRY=0
+POLL="${LAC_POLL_SEC:-5}"
+TIMEOUT="${LAC_TASK_TIMEOUT:-900}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lanes)       LANES="${2:-}"; shift 2 ;;
+    --concurrency) CONCURRENCY="${2:-1}"; shift 2 ;;
+    --once)        ONCE=1; shift ;;
+    --max)         MAX="${2:-0}"; shift 2 ;;
+    --idle-exit)   IDLE_EXIT="${2:-0}"; shift 2 ;;
+    --dry-run)     DRY=1; shift ;;
+    -h|--help)     sed -n '2,36p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+lac_is_int "$CONCURRENCY" || { echo "✗ --concurrency must be a number" >&2; exit 2; }
+lac_need_name || exit 3
+
+EXECUTOR="${LAC_EXECUTOR:-}"
+if [ "$DRY" = 0 ]; then
+  [ -n "$EXECUTOR" ]  || { echo "✗ LAC_EXECUTOR is not set — nothing to run work with." >&2
+                           echo "  See $REPO/executors/ for examples." >&2; exit 3; }
+  [ -x "$EXECUTOR" ]  || { echo "✗ LAC_EXECUTOR is not executable: $EXECUTOR" >&2; exit 3; }
+fi
+
+STATE_DIR="${LAC_STATE_DIR:-$HOME/.lacunari}"
+mkdir -p "$STATE_DIR"
+LOG="${LAC_WORK_LOG:-$STATE_DIR/work.log}"
+log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"; }
+
+# Lanes as a SQL array literal, built from a validated list.
+echo "$LANES" | grep -qE '^[A-Za-z0-9_:*-]+(,[A-Za-z0-9_:*-]+)*$' \
+  || { echo "✗ --lanes must be a comma-separated list of lane names" >&2; exit 2; }
+
+DRAINING=0
+declare -a JOB_PIDS=()
+declare -a JOB_TASKS=()
+
+# ── shutdown ─────────────────────────────────────────────────────────────────
+# Stop claiming, let running jobs finish, then release anything still ours. The
+# alternative — exiting immediately — leaves claims that nobody can touch until
+# the lease expires, which looks like the fleet has stalled.
+shutdown() {
+  [ "$DRAINING" = 1 ] && return
+  DRAINING=1
+  echo
+  log "shutdown requested — finishing ${#JOB_PIDS[@]} job(s) in flight, not taking new work"
+}
+trap shutdown INT TERM
+
+release_mine() {
+  local n
+  n="$(sq1 "UPDATE lac_tasks
+               SET state='open', owner=NULL, claimed_at=NULL, heartbeat_at=NULL, updated_at=now()
+             WHERE owner = :'me' AND state='claimed'
+         RETURNING id;" -v me="$LAC_NAME" 2>/dev/null | grep -c . || true)"
+  [ "${n:-0}" -gt 0 ] && log "released $n unfinished claim(s) back to the queue"
+  return 0
+}
+
+# ── one task, start to finish ────────────────────────────────────────────────
+# Runs in a subshell as a background job. The heartbeat is a child of that
+# subshell so it dies with the job, however the job ends.
+run_task() {
+  local id="$1" lane="$2" title="$3"
+  local detail out rc short
+  detail="$(sq1 "SELECT COALESCE(detail,'') FROM lac_tasks WHERE id = :id;" -v id="$id")"
+  [ -z "$detail" ] && detail="$title"
+
+  # Heartbeat until the job ends.
+  #
+  # Two details that are not cosmetic:
+  #  * stdout/stderr go to /dev/null. Otherwise this subshell — and the `sleep`
+  #    it forks — inherit the worker's stdout and hold the pipe open after the
+  #    task is finished, so `lac work --once | tee log` hangs for a full
+  #    heartbeat interval with the work already done.
+  #  * it sleeps in short chunks. `sleep 60` cannot be interrupted cleanly, and
+  #    killing the subshell orphans it; short sleeps bound the lingering to a
+  #    couple of seconds even if a signal is missed.
+  ( trap 'exit 0' TERM INT
+    while true; do
+      i=0
+      while [ "$i" -lt 30 ]; do sleep 2; i=$((i+1)); done
+      ctask beat "$id" >/dev/null 2>&1 || exit 0
+    done ) >/dev/null 2>&1 &
+  local hb=$!
+
+  local runner=()
+  command -v timeout >/dev/null 2>&1 && runner=(timeout "$TIMEOUT")
+
+  set +e
+  out="$(printf '%s' "$detail" | \
+    LAC_TASK_ID="$id" LAC_TASK_LANE="$lane" LAC_TASK_TITLE="$title" \
+    LAC_COST_FILE="$STATE_DIR/cost.$id.$$" \
+    "${runner[@]}" "$EXECUTOR" --task-id "$id" --lane "$lane" --title "$title" 2>&1)"
+  rc=$?
+  set -e
+
+  # Children first: killing the subshell reparents its `sleep`, after which it
+  # can no longer be found by parent pid.
+  pkill -P "$hb" 2>/dev/null || true
+  kill "$hb" 2>/dev/null || true
+  wait "$hb" 2>/dev/null || true
+
+  # An executor can report what it spent by writing "<micros> <model> <in> <out>"
+  # to $LAC_COST_FILE. Optional; absence just means no cost data.
+  local costfile="$STATE_DIR/cost.$id.$$"
+  if [ -f "$costfile" ]; then
+    read -r micros model intok outtok < "$costfile" || true
+    if [ -n "${micros:-}" ]; then
+      sq1 "INSERT INTO lac_costs(task_id, agent, lane, model, input_tokens, output_tokens, cost_micros)
+           VALUES (:id, :'a', :'l', NULLIF(:'m',''), :i, :o, :c);" \
+          -v id="$id" -v a="$LAC_NAME" -v l="$lane" -v m="${model:-}" \
+          -v i="${intok:-0}" -v o="${outtok:-0}" -v c="$micros" >/dev/null 2>&1 || true
+    fi
+    rm -f "$costfile"
+  fi
+
+  case "$rc" in
+    0)   short="$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"
+         ctask "done" "$id" "$short" >/dev/null 2>&1
+         log "✓ #$id done" ;;
+    2)   ctask block "$id" "executor refused: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-160)" >/dev/null 2>&1
+         log "■ #$id blocked (executor refused)" ;;
+    124) ctask block "$id" "timed out after ${TIMEOUT}s" >/dev/null 2>&1
+         log "■ #$id blocked (timeout)" ;;
+    *)   ctask block "$id" "executor error rc=$rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-160)" >/dev/null 2>&1
+         log "■ #$id blocked (rc=$rc)" ;;
+  esac
+  printf '%s\n' "$out" >> "$LOG"
+}
+
+# ── claim one ────────────────────────────────────────────────────────────────
+# Atomic: the SELECT and the UPDATE are one statement, so two workers racing
+# produce one winner. FOR UPDATE SKIP LOCKED means the loser takes the *next*
+# task instead of failing, which is what keeps a fleet busy.
+claim_one() {
+  sq1 "
+    WITH pick AS (
+      SELECT t.id
+        FROM lac_tasks t
+       WHERE t.state = 'open'
+         AND t.lane_tag = ANY(string_to_array(:'lanes', ','))
+         -- The materialised counter, not lac_deps_met(): the function was
+         -- evaluated per candidate row and made claim latency proportional to
+         -- how much gated work was queued ahead. See schema/003_scale.sql.
+         AND t.deps_unmet = 0
+         AND (t.requires = '{}' OR lac_caps_met(t.id, :'me'))
+         AND NOT lac_task_budget_blocked(t.id, :'me')
+       ORDER BY t.priority, t.created_at
+       FOR UPDATE SKIP LOCKED
+       LIMIT 1
+    )
+    UPDATE lac_tasks t
+       SET state='claimed', owner=:'me', claimed_at=now(), heartbeat_at=now(), updated_at=now()
+      FROM pick
+     WHERE t.id = pick.id
+    RETURNING t.id || E'\037' || t.lane_tag || E'\037' || replace(t.title, E'\n', ' ');" \
+    -v lanes="$LANES" -v me="$LAC_NAME"
+}
+
+reap_finished() {
+  local i alive_p=() alive_t=()
+  for i in "${!JOB_PIDS[@]}"; do
+    if kill -0 "${JOB_PIDS[$i]}" 2>/dev/null; then
+      alive_p+=("${JOB_PIDS[$i]}"); alive_t+=("${JOB_TASKS[$i]}")
+    else
+      wait "${JOB_PIDS[$i]}" 2>/dev/null || true
+    fi
+  done
+  JOB_PIDS=(${alive_p[@]+"${alive_p[@]}"})
+  JOB_TASKS=(${alive_t[@]+"${alive_t[@]}"})
+}
+
+# ── main loop ────────────────────────────────────────────────────────────────
+log "worker $LAC_NAME up — lanes [$LANES], concurrency $CONCURRENCY, executor $(basename "${EXECUTOR:-none}")"
+[ "$DRY" = 1 ] && log "DRY RUN — nothing will be claimed"
+
+DONE_COUNT=0
+IDLE_SINCE="$(date +%s)"
+
+while true; do
+  reap_finished
+
+  if [ "$DRAINING" = 1 ]; then
+    [ "${#JOB_PIDS[@]}" -eq 0 ] && break
+    sleep 1; continue
+  fi
+
+  if [ "$MAX" -gt 0 ] && [ "$DONE_COUNT" -ge "$MAX" ]; then
+    log "reached --max $MAX"; shutdown; continue
+  fi
+
+  if [ "${#JOB_PIDS[@]}" -ge "$CONCURRENCY" ]; then
+    sleep 1; continue
+  fi
+
+  if [ "$DRY" = 1 ]; then
+    sq "SELECT id, priority, lane_tag AS lane, left(title,50) AS title
+          FROM lac_tasks
+         WHERE state='open' AND lane_tag = ANY(string_to_array(:'lanes', ','))
+           AND deps_unmet = 0 AND (requires='{}' OR lac_caps_met(id, :'me'))
+         ORDER BY priority, created_at LIMIT 20;" -v lanes="$LANES" -v me="$LAC_NAME"
+    exit 0
+  fi
+
+  ROW="$(claim_one || true)"
+  if [ -n "$ROW" ]; then
+    IFS=$'\037' read -r TID TLANE TTITLE <<<"$ROW"
+    log "▶ #$TID [$TLANE] $TTITLE"
+    run_task "$TID" "$TLANE" "$TTITLE" &
+    JOB_PIDS+=("$!"); JOB_TASKS+=("$TID")
+    DONE_COUNT=$((DONE_COUNT+1))
+    IDLE_SINCE="$(date +%s)"
+    continue
+  fi
+
+  # Nothing claimable.
+  if [ "$ONCE" = 1 ]; then
+    [ "${#JOB_PIDS[@]}" -eq 0 ] && break
+    sleep 1; continue
+  fi
+
+  if [ "$IDLE_EXIT" -gt 0 ] && [ $(( $(date +%s) - IDLE_SINCE )) -ge "$IDLE_EXIT" ]; then
+    log "idle for ${IDLE_EXIT}s — exiting"; break
+  fi
+
+  # Sleep on NOTIFY rather than spinning: a new task wakes us immediately, and an
+  # idle worker costs one blocked connection instead of a query every second.
+  PSQL -q -c "LISTEN lac_update;" -c "SELECT pg_sleep($POLL);" >/dev/null 2>&1 || sleep "$POLL"
+done
+
+reap_finished
+release_mine
+log "worker $LAC_NAME stopped after $DONE_COUNT task(s)"

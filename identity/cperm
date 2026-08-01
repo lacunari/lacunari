@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# cperm — the permission gate. Answers "may this agent act on this lane?" by
+# EXIT CODE, so anything with a shell can gate on it:
+#
+#     cperm "$LAC_NAME" deploy && ./deploy.sh
+#
+# Decision:
+#   unknown agent        → DENY   (default-deny)
+#   status ≠ 'active'    → DENY
+#   permission '*'       → ALLOW everything
+#   otherwise            → the action must glob-match a permission
+#                          ('deploy:*' matches 'deploy:restart'; 'content' matches only 'content')
+#
+#   cperm <agent> <lane-or-action> [-q]     exit 0 = allow, 1 = deny, 2 = usage
+#
+# ── WHAT THIS IS NOT ─────────────────────────────────────────────────────────
+# This is a COOPERATIVE gate, not a security boundary. It constrains agents that
+# ask; it cannot stop one that doesn't. An agent holding database credentials can
+# write to any lane regardless of what cperm says.
+#
+# For an actual boundary, use the database: give untrusted peers their own role
+# with narrower grants (see schema/grants.sql). Use cperm to keep well-behaved
+# agents inside their lane and to make intent auditable — which is most of the
+# value most of the time, as long as you know which one you have.
+set -u
+set -f  # no pathname expansion — permissions may legitimately be '*'
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+QUIET=0
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    -q|--quiet) QUIET=1;;
+    *) ARGS+=("$a");;
+  esac
+done
+AGENT="${ARGS[0]:-}"; ACTION="${ARGS[1]:-}"
+if [ -z "$AGENT" ] || [ -z "$ACTION" ]; then
+  echo 'usage: cperm <agent> <lane-or-action> [-q]   (exit 0 allow / 1 deny)' >&2; exit 2; fi
+
+say() { [ "$QUIET" -eq 1 ] || echo "$1"; }
+
+# One round-trip: "<status>|<space-joined perms>". The status vocabulary contains
+# no '|', so splitting on the first one cleanly separates it from the perms.
+ROW="$(sq1 "SELECT status || '|' || array_to_string(permissions,' ')
+              FROM lac_agents WHERE agent_name = :'a';" -v a="$AGENT")" || exit 1
+if [ -z "$ROW" ]; then
+  say "✗ deny: unknown agent '$AGENT' (default-deny)"; exit 1
+fi
+STATUS="${ROW%%|*}"
+PERMS="${ROW#*|}"
+if [ "$STATUS" != "active" ]; then
+  say "✗ deny: agent '$AGENT' is $STATUS (not active)"; exit 1
+fi
+for p in $PERMS; do
+  # Unquoted RHS on purpose: permissions are globs ("deploy:*"), so this is
+  # pattern matching, not string comparison.
+  # shellcheck disable=SC2053
+  if [ "$p" = "*" ] || [[ "$ACTION" == $p ]]; then
+    say "✓ allow: $AGENT → $ACTION (matched permission '$p')"; exit 0
+  fi
+done
+say "✗ deny: $AGENT → $ACTION (no matching permission)"; exit 1

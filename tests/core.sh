@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# tests/core.sh — the bus, the queue, identity, the keeper, the drainer.
+# Run via tests/run-all.sh (which provides LAC_TEST_DSN and REPO).
+set -u
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+. "$REPO/tests/lib.sh"
+
+DSN="$(lac_test_db lac_test_core)" || { echo "✗ could not create the test database" >&2; exit 1; }
+export LAC_DSN="$DSN"
+export LAC_NAME="tester"
+export LAC_STATE_DIR; LAC_STATE_DIR="$(mktemp -d)"
+export PATH="$REPO/bus:$REPO/tasks:$REPO/identity:$REPO/bin:$REPO/rules:$REPO/orchestrator:$REPO/pods:$REPO/observability:$PATH"
+trap 'rm -rf "$LAC_STATE_DIR"' EXIT
+
+q() { psql "$DSN" -tAqc "$1"; }
+
+suite "SCHEMA"
+ok  "core schema is idempotent" psql "$DSN" -q -f "$REPO/schema/core.sql"
+# Named, not counted: a count assertion breaks on every migration and tells you
+# nothing about WHICH table is missing.
+eq  "every expected table exists" "" "$(q "
+      SELECT string_agg(t, ', ') FROM unnest(ARRAY[
+        'lac_messages','lac_tasks','lac_agents','lac_agent_status',
+        'lac_decisions','lac_pods','lac_pod_members','lac_costs',
+        'lac_budgets','lac_policies','lac_observations']) t
+       WHERE to_regclass('public.' || t) IS NULL;")"
+
+suite "BUS"
+ok       "csend posts"           csend "#general" "hello world"
+contains "cread shows it"        "hello world" "$(cread)"
+contains "channel filter works"  "hello world" "$(cread '#general')"
+csend "#other" "elsewhere" >/dev/null
+not_contains "channel filter excludes" "elsewhere" "$(cread '#general')"
+not_contains "since-id filters out older messages" "hello world" "$(cread '#general' 99999)"
+contains "cwho lists the sender"  "tester" "$(cwho 60)"
+
+suite "TASK QUEUE"
+out="$(ctask add research "first task" "some detail" 3)"
+contains "ctask add reports an id" "#1" "$out"
+contains "ctask list shows it"     "first task" "$(ctask list)"
+contains "lane filter works"       "first task" "$(ctask list research)"
+eq  "wrong lane is empty"          "" "$(ctask list nosuchlane | grep -c 'first task' | tr -d ' ' | sed 's/^0$//')"
+ok       "claim succeeds"          ctask claim 1
+deny     "double claim refused"    ctask claim 1
+contains "double claim explains"   "not claimable" "$(ctask claim 1 2>&1)"
+ok       "heartbeat works"         ctask beat 1
+ok       "done works"              ctask "done" 1 "the result"
+eq  "result was recorded"          "the result" "$(q "SELECT result FROM lac_tasks WHERE id=1;")"
+deny     "cannot re-finish"        ctask "done" 1
+ctask add ops "blocked one" "d" 2 >/dev/null
+ok       "block works"             ctask block 2 "waiting on a human"
+eq  "blocker recorded"             "waiting on a human" "$(q "SELECT blocker FROM lac_tasks WHERE id=2;")"
+deny     "claim of missing task"   ctask claim 99999
+contains "missing task explains"   "does not exist" "$(ctask claim 99999 2>&1)"
+deny     "non-numeric id rejected" ctask claim abc
+
+suite "IDENTITY"
+ok       "register an agent"       cagent register bot-1 --owner tester --role researcher --perms "research,docs"
+ok       "permitted lane allowed"  cperm bot-1 research -q
+deny     "other lane denied"       cperm bot-1 deploy -q
+deny     "unknown agent denied"    cperm ghost research -q
+ok       "revoke"                  cagent revoke bot-1
+deny     "revoked agent denied"    cperm bot-1 research -q
+contains "cwho shows the role"     "researcher" "$(cagent register tester --owner me --role researcher --perms '*' >/dev/null; cwho 60)"
+
+suite "POLICY GATE"
+ok       "allow rule exits 0"      crule check deploy-fix
+shell_ok "ask rule exits 2"        "crule check money-transfer; [ \$? -eq 2 ]"
+shell_ok "unknown falls back to ask" "crule check wat-is-this; [ \$? -eq 2 ]"
+
+suite "SQL INJECTION"
+# Each of these would have executed as SQL under the original string-splicing.
+csend "#general" 'pwn$m$, $c$general$c$); DROP TABLE lac_tasks; --' >/dev/null 2>&1
+ctask add "lane'; DROP TABLE lac_agents; --" "title'; DELETE FROM lac_tasks; --" "d" 5 >/dev/null 2>&1
+LAC_NAME="evil'; DROP TABLE lac_messages; --" csend "#general" "spoof" >/dev/null 2>&1
+cread "#general'; DROP TABLE lac_tasks; --" >/dev/null 2>&1
+eq  "no table was dropped"         "" "$(q "
+      SELECT string_agg(t, ', ') FROM unnest(ARRAY[
+        'lac_messages','lac_tasks','lac_agents','lac_costs','lac_policies']) t
+       WHERE to_regclass('public.' || t) IS NULL;")"
+eq  "payload stored as data"       "1" "$(q "SELECT count(*) FROM lac_messages WHERE msg LIKE '%DROP TABLE lac_tasks%';")"
+
+suite "KEEPER"
+q "UPDATE lac_tasks SET state='claimed', owner='ghost', claimed_at=now()-interval '2 hours', heartbeat_at=now()-interval '2 hours' WHERE id=2;" >/dev/null
+q "UPDATE lac_tasks SET state='claimed' WHERE id=2;" >/dev/null
+ok  "keeper runs clean" bash "$REPO/tasks/lac-keeper.sh"
+eq  "stale claim released" "open" "$(q "SELECT state FROM lac_tasks WHERE id=2;")"
+eq  "owner cleared"        ""     "$(q "SELECT COALESCE(owner,'') FROM lac_tasks WHERE id=2;")"
+shell_ok "keeper wrote a health line" "grep -q 'open=' '$LAC_STATE_DIR/keeper.log'"
+# Second run must dedupe rather than repeat the nag — the 172-nags lesson.
+bash "$REPO/tasks/lac-keeper.sh"
+before="$(q "SELECT count(*) FROM lac_messages WHERE sender='lac-keeper';")"
+bash "$REPO/tasks/lac-keeper.sh"
+eq  "nag is deduplicated" "$before" "$(q "SELECT count(*) FROM lac_messages WHERE sender='lac-keeper';")"
+
+suite "DRAINER"
+export LAC_DRAIN_LANE=auto
+shell_deny "refuses without an executor" "LAC_EXECUTOR= bash '$REPO/tasks/lac-drain.sh'"
+export LAC_EXECUTOR="$REPO/executors/shell"
+ok  "empty lane is a silent no-op" bash "$REPO/tasks/lac-drain.sh"
+ctask add auto "run me" 'echo "executor ran"' 1 >/dev/null
+ID="$(q "SELECT id FROM lac_tasks WHERE title='run me';")"
+ok  "drains a task" bash "$REPO/tasks/lac-drain.sh"
+eq  "task marked done" "done" "$(q "SELECT state FROM lac_tasks WHERE id=$ID;")"
+contains "output captured as result" "executor ran" "$(q "SELECT result FROM lac_tasks WHERE id=$ID;")"
+ctask add auto "fail me" 'echo starting; exit 9' 1 >/dev/null
+FID="$(q "SELECT id FROM lac_tasks WHERE title='fail me';")"
+bash "$REPO/tasks/lac-drain.sh"
+eq  "failure blocks, never vanishes" "blocked" "$(q "SELECT state FROM lac_tasks WHERE id=$FID;")"
+contains "blocker records the error"  "rc=9" "$(q "SELECT blocker FROM lac_tasks WHERE id=$FID;")"
+
+suite "ORCHESTRATOR"
+contains "cbuild plans without writing" "5 tasks" "$(cbuild 'a test goal')"
+before="$(q "SELECT count(*) FROM lac_tasks;")"
+cbuild "a test goal" >/dev/null
+eq  "plan really wrote nothing" "$before" "$(q "SELECT count(*) FROM lac_tasks;")"
+ok  "cbuild run files tasks" cbuild run "a test goal" --yes
+shell_ok "tasks were created" "[ \"\$(psql '$DSN' -tAqc \"SELECT count(*) FROM lac_tasks;\")\" -gt $before ]"
+not_contains "slug has no spaces" " " "$(q "SELECT agent_name FROM lac_agents WHERE agent_name LIKE 'bld-%' LIMIT 1;")"
+
+suite "CLI COMPLETENESS"
+ctask add backend "assignable" "d" 4 >/dev/null
+AID="$(q "SELECT id FROM lac_tasks WHERE title='assignable';")"
+ok       "assign"              ctask assign "$AID" someone-else
+eq  "owner changed"            "someone-else" "$(q "SELECT owner FROM lac_tasks WHERE id=$AID;")"
+ok       "prio"                ctask prio "$AID" 1
+eq  "priority changed"         "1" "$(q "SELECT priority FROM lac_tasks WHERE id=$AID;")"
+ok       "block then reopen"   ctask block "$AID" "stuck"
+ok       "reopen"              ctask reopen "$AID"
+eq  "reopened is open"         "open" "$(q "SELECT state FROM lac_tasks WHERE id=$AID;")"
+eq  "reopen clears blocker"    ""     "$(q "SELECT COALESCE(blocker,'') FROM lac_tasks WHERE id=$AID;")"
+deny     "reopen an open task" ctask reopen "$AID"
+contains "search finds it"     "assignable" "$(ctask search assignable)"
+not_contains "search misses others" "assignable" "$(ctask search zzznotpresent)"
+ctask add ops "mine-test" "d" 3 >/dev/null
+MID="$(q "SELECT id FROM lac_tasks WHERE title='mine-test';")"
+ctask claim "$MID" >/dev/null
+contains "mine lists my claims" "mine-test" "$(ctask mine)"
+
+suite "JSON OUTPUT"
+shell_ok "ctask list --json parses"  "ctask list --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+shell_ok "ctask show --json parses"  "ctask show $MID --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+shell_ok "ctask mine --json parses"  "ctask mine --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+shell_ok "cread --json parses"       "cread --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+shell_ok "cask list --json parses"   "cask list --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+shell_ok "json types survive"        "ctask show $MID --json | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; assert isinstance(d[\"priority\"], int); assert d[\"done_at\"] is None'"
+shell_ok "empty result is []"        "[ \"\$(ctask search zzznotpresent --json)\" = '[]' ]"
+
+suite "VIEWS AND BOARD"
+ok  "views apply" psql "$DSN" -q -f "$REPO/schema/views.sql"
+eq  "every reporting view exists" "" "$(q "
+      SELECT string_agg(v, ', ') FROM unnest(ARRAY[
+        'lac_v_board','lac_v_lanes','lac_v_presence','lac_v_inbox',
+        'lac_v_activity','lac_v_tree']) v
+       WHERE to_regclass('public.' || v) IS NULL;")"
+shell_ok "cwho --json uses the view" "cwho --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+ok  "cboard --once renders" env NO_COLOR=1 "$REPO/bin/cboard" --once
+shell_ok "cboard --json parses"      "'$REPO/bin/cboard' --json | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; assert set(d)>= {\"lanes\",\"tasks\",\"presence\",\"inbox\"}'"
+# is_stale must actually fire — it silently never did when compared as t/f
+q "UPDATE lac_tasks SET state='claimed', owner='ghost', claimed_at=now()-interval '2 hours', heartbeat_at=now()-interval '2 hours' WHERE id=$MID;" >/dev/null
+eq  "is_stale detects a silent claim" "t" "$(q "SELECT is_stale FROM lac_v_board WHERE id=$MID;")"
+contains "cboard shows it as stale" "stale" "$(NO_COLOR=1 "$REPO/bin/cboard" --once)"
+contains "inbox includes blocked work" "blocked-task" "$("$REPO/bin/lac" inbox)"
+
+suite "LAC DISPATCHER"
+ok       "lac doctor runs"    "$REPO/bin/lac" doctor
+contains "doctor reports the schema" "tables" "$("$REPO/bin/lac" doctor)"
+contains "doctor warns on cron" "keeper" "$("$REPO/bin/lac" doctor)"
+contains "lac task dispatches" "assignable" "$("$REPO/bin/lac" task list)"
+
+suite "DECISIONS"
+ok       "cask raises one"      cask "approve this?" "detail" 5
+contains "it is listed"         "approve this?" "$(cask list)"
+ok       "cresolve answers it"  cresolve 1 "yes, go ahead"
+eq  "answer recorded"           "yes, go ahead" "$(q "SELECT answer FROM lac_decisions WHERE id=1;")"
+not_contains "resolved leaves the queue" "approve this?" "$(cask list)"
+
+report

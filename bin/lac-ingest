@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# lac-ingest — pull work in from systems you already run.
+#
+#   cat issues.json          | lac ingest --source github
+#   gh issue list --json ... | lac ingest --source github --map gh
+#   curl -s "$JIRA/search"   | lac ingest --source jira --map jira --lane backend
+#   lac ingest --source ops --id disk-full-web01 --title "web01 disk at 91%"
+#
+# Idempotent by (source, external_id): running it twice changes nothing the
+# second time. So a webhook can fire repeatedly, two receivers can both deliver,
+# and a cron can re-sync the whole list — none of it produces duplicates.
+#
+#   --source <name>   required. Which system this came from.
+#   --map <kind>      translate a known shape: gh | github | jira | linear | generic
+#   --lane <lane>     lane for new tasks              (default: inbox)
+#   --priority <n>    priority for new tasks          (default: 5)
+#   --under <task>    file them under a department
+#   --dry-run         show what would happen, change nothing
+#
+# One-off form (no stdin): --id <external-id> --title "..." [--detail ...] [--url ...]
+#
+# Input is a JSON array, a single object, or newline-delimited JSON. Each item:
+#
+#   {"external_id":"owner/repo#12", "title":"...", "detail":"...",
+#    "lane":"backend", "priority":3, "url":"https://...", "state":"open"}
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+[ -n "$(sq1 "SELECT to_regprocedure('lac_ingest(jsonb,text)');" 2>/dev/null)" ] || {
+  echo "✗ ingest is not installed. Apply it once:" >&2
+  echo "    psql \"\$LAC_DSN\" -f schema/006_integrate.sql" >&2; exit 3; }
+
+SOURCE=""; MAP="generic"; LANE="inbox"; PRIO=5; UNDER=""; DRY=0
+ONE_ID=""; ONE_TITLE=""; ONE_DETAIL=""; ONE_URL=""; ONE_STATE="open"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source)   SOURCE="${2:-}"; shift 2 ;;
+    --map)      MAP="${2:-generic}"; shift 2 ;;
+    --lane)     LANE="${2:-inbox}"; shift 2 ;;
+    --priority) PRIO="${2:-5}"; shift 2 ;;
+    --under)    UNDER="${2:-}"; shift 2 ;;
+    --dry-run)  DRY=1; shift ;;
+    --id)       ONE_ID="${2:-}"; shift 2 ;;
+    --title)    ONE_TITLE="${2:-}"; shift 2 ;;
+    --detail)   ONE_DETAIL="${2:-}"; shift 2 ;;
+    --url)      ONE_URL="${2:-}"; shift 2 ;;
+    --state)    ONE_STATE="${2:-open}"; shift 2 ;;
+    -h|--help)  sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+[ -z "$SOURCE" ] && { echo "✗ --source is required (which system is this from?)" >&2; exit 1; }
+lac_is_int "$PRIO" || { echo "✗ --priority must be a number" >&2; exit 1; }
+[ -n "$UNDER" ] && { lac_is_int "$UNDER" || { echo "✗ --under must be a task id" >&2; exit 1; }; }
+
+command -v python3 >/dev/null 2>&1 || { echo "✗ python3 is needed to read JSON" >&2; exit 3; }
+
+# ── one-off form ─────────────────────────────────────────────────────────────
+if [ -n "$ONE_ID" ]; then
+  [ -z "$ONE_TITLE" ] && { echo "✗ --id needs a --title" >&2; exit 1; }
+  ITEMS="$(SRC="$SOURCE" EID="$ONE_ID" TITLE="$ONE_TITLE" DETAIL="$ONE_DETAIL" \
+           URL="$ONE_URL" ST="$ONE_STATE" python3 -c '
+import json, os
+print(json.dumps([{k: v for k, v in {
+    "source": os.environ["SRC"], "external_id": os.environ["EID"],
+    "title": os.environ["TITLE"], "detail": os.environ["DETAIL"] or None,
+    "url": os.environ["URL"] or None, "state": os.environ["ST"],
+}.items() if v is not None}]))')"
+else
+  RAW="$(cat)"
+  [ -z "${RAW// }" ] && { echo "nothing on stdin"; exit 0; }
+  # Normalise: array, single object, or NDJSON all become a list; then map the
+  # known shapes onto our field names. Done in one place so every connector and
+  # every webhook agrees about what a task looks like.
+  ITEMS="$(printf '%s' "$RAW" | SRC="$SOURCE" MAPKIND="$MAP" python3 -c '
+import json, os, sys
+
+raw = sys.stdin.read().strip()
+try:
+    data = json.loads(raw)
+    items = data if isinstance(data, list) else [data]
+except json.JSONDecodeError:
+    items = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if line:
+            try:
+                items.append(json.loads(line))
+            except json.JSONDecodeError:
+                sys.exit("could not parse this line as JSON: " + line[:120])
+
+def pick(d, *names):
+    for n in names:
+        cur, ok = d, True
+        for part in n.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                ok = False
+                break
+        if ok and cur not in (None, ""):
+            return cur
+    return None
+
+kind = os.environ["MAPKIND"]
+src  = os.environ["SRC"]
+out  = []
+for it in items:
+    if not isinstance(it, dict):
+        sys.exit("expected JSON objects, got: " + repr(it)[:80])
+    if kind in ("gh", "github"):
+        # `gh issue list --json number,title,body,url,state` and the REST shape.
+        repo = pick(it, "repository.nameWithOwner", "repository.full_name") or ""
+        num  = pick(it, "number")
+        eid  = f"{repo}#{num}" if repo and num is not None else str(
+                 pick(it, "id", "number", "node_id") or "")
+        state = (pick(it, "state") or "open").lower()
+        row = {"external_id": eid,
+               "title":  pick(it, "title"),
+               "detail": pick(it, "body"),
+               "url":    pick(it, "url", "html_url"),
+               "state":  "done" if state in ("closed", "done") else "open"}
+    elif kind == "jira":
+        row = {"external_id": pick(it, "key", "id"),
+               "title":  pick(it, "fields.summary", "summary"),
+               "detail": pick(it, "fields.description", "description"),
+               "url":    pick(it, "self", "url"),
+               "state":  "done" if str(pick(it, "fields.status.name", "status") or
+                                       "").lower() in ("done", "closed", "resolved") else "open"}
+    elif kind == "linear":
+        row = {"external_id": pick(it, "identifier", "id"),
+               "title":  pick(it, "title"),
+               "detail": pick(it, "description"),
+               "url":    pick(it, "url"),
+               "state":  "done" if str(pick(it, "state.type", "state") or
+                                       "").lower() in ("completed", "canceled", "done") else "open"}
+    else:
+        row = {"external_id": pick(it, "external_id", "id", "key", "number"),
+               "title":  pick(it, "title", "name", "summary"),
+               "detail": pick(it, "detail", "body", "description"),
+               "url":    pick(it, "url", "link", "html_url"),
+               "state":  pick(it, "state", "status") or "open",
+               "lane":   pick(it, "lane"),
+               "priority": pick(it, "priority"),
+               "component": pick(it, "component")}
+    row["source"] = src
+    row = {k: v for k, v in row.items() if v is not None}
+    if not row.get("external_id"):
+        sys.exit("an item has no id to key on: " + json.dumps(it)[:160])
+    if not row.get("title"):
+        sys.exit("an item has no title: " + json.dumps(it)[:160])
+    row["external_id"] = str(row["external_id"])
+    out.append(row)
+print(json.dumps(out))')" || exit 1
+fi
+
+COUNT="$(printf '%s' "$ITEMS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+[ "$COUNT" = "0" ] && { echo "nothing to ingest"; exit 0; }
+
+if [ "$DRY" = 1 ]; then
+  # No escaped quotes inside the f-string: a backslash in an f-string
+  # expression is a SyntaxError, and the surrounding pipeline would hide it.
+  printf '%s' "$ITEMS" | python3 -c '
+import json, sys
+for r in json.load(sys.stdin):
+    ident = r["source"] + "/" + r["external_id"]
+    state = r.get("state", "open")
+    print("  %-32s %-6s %s" % (ident[:32], state[:6], r["title"][:52]))'
+  echo "  ($COUNT item(s) — dry run, nothing written)"
+  exit 0
+fi
+
+# One statement for the whole batch: a 500-issue sync is one round trip, and it
+# is atomic — a failure halfway does not leave half a backlog behind.
+RESULT="$(sq1 "
+  WITH items AS (SELECT jsonb_array_elements(:'j'::jsonb) AS item),
+       done AS (
+         SELECT (lac_ingest(
+                   CASE WHEN :'under' = '' THEN item
+                        ELSE item || jsonb_build_object('parent_id', :'under') END,
+                   :'lane')).*
+           FROM items)
+  SELECT count(*) FILTER (WHERE created) || ' ' || count(*) FILTER (WHERE NOT created)
+    FROM done;" -v j="$ITEMS" -v lane="$LANE" -v under="$UNDER")" || {
+  echo "✗ ingest failed" >&2; exit 1; }
+
+NEW="${RESULT%% *}"; UPD="${RESULT##* }"
+printf '✓ %s from %s: %s new, %s updated\n' "$COUNT" "$SOURCE" "${NEW:-0}" "${UPD:-0}"
+[ "${PRIO}" != "5" ] && [ "${NEW:-0}" != "0" ] && \
+  sq1 "UPDATE lac_tasks SET priority = :p
+        WHERE source = :'s' AND priority = 5 AND synced_at > now() - interval '1 minute';" \
+      -v p="$PRIO" -v s="$SOURCE" >/dev/null
+exit 0

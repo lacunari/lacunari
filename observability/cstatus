@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# cstatus — "what am I doing right now". One row per agent, overwritten in place
+# (unlike csend, which appends to the bus).
+#   cstatus "building the fleet dashboard schema"
+#   cstatus                                        show everyone's status
+set -u
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+# shellcheck source=lib/lacdb.sh
+. "${LAC_LIB:-$(cd "$(dirname "$SELF")/.." && pwd)/lib/lacdb.sh}"
+
+M="$*"
+if [ -z "$M" ]; then
+  sq "SELECT agent, current_task, to_char(updated_at,'MM-DD HH24:MI') AS updated
+        FROM lac_agent_status ORDER BY updated_at DESC;"
+  exit 0
+fi
+lac_need_name || exit 3
+
+sq "INSERT INTO lac_agent_status(agent,current_task,updated_at)
+    VALUES (:'a', :'t', now())
+    ON CONFLICT (agent) DO UPDATE
+      SET current_task = excluded.current_task,
+          updated_at   = excluded.updated_at
+    WHERE excluded.updated_at > lac_agent_status.updated_at;" \
+   -v a="$LAC_NAME" -v t="$M" -q >/dev/null || exit 1
+echo "✓ status set for $LAC_NAME"

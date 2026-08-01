@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# planners/offline — decompose a goal node using nothing but the archive.
+#
+# No model, no network. This planner exists to prove the architecture does not
+# depend on an LLM: the web already knows where the record breaks, and a hole in
+# the record is a research task whether or not anything generated prose about it.
+#
+# Reads a context pack on stdin, writes {"atomic":…, "subtasks":[…]} on stdout.
+set -u
+
+PY=""
+for p in python3 /usr/bin/python3; do command -v "$p" >/dev/null 2>&1 && { PY="$p"; break; }; done
+[ -z "$PY" ] && { echo '{"atomic":true,"subtasks":[]}'; exit 1; }
+
+# The program goes to a file, NOT a heredoc on the interpreter's stdin — the
+# context pack IS stdin, and a heredoc would eat it.
+PYSRC="$(mktemp)"; trap 'rm -f "$PYSRC"' EXIT
+cat > "$PYSRC" <<'PYEOF'
+import json, sys
+
+try:
+    ctx = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+
+node     = ctx.get("node") or {}
+goal     = ctx.get("goal") or {}
+web      = ctx.get("web") or {}
+depth    = int(ctx.get("depth") or 0)
+maxdepth = int(ctx.get("max_depth") or 4)
+title    = (node.get("title") or "").strip()
+
+subtasks = []
+def add(t, detail="", pri=3, atomic=False, mins=60, requires=None):
+    if not t:
+        return
+    s = {"title": t[:180], "detail": detail[:900], "priority": pri,
+         "atomic": atomic, "est_minutes": mins}
+    if requires:
+        s["requires"] = requires
+    subtasks.append(s)
+
+# At the last permitted level everything must be real work, or the tree ends in
+# a row of questions nobody can action.
+leaf = depth >= maxdepth - 1
+
+# ── what the archive itself says is missing ──────────────────────────────────
+# These are not guesses. Each is a concrete hole a person can be sent at.
+for g in (web.get("timeline_gaps") or [])[:6]:
+    add("Find %s material for %s" % (g.get("name", "the subject"), g.get("year")),
+        "The archive covers %s-%s for %s but holds nothing from %s."
+        % (g.get("from_yr"), g.get("to_yr"), g.get("name"), g.get("year")),
+        pri=2, atomic=True, mins=120)
+
+for s in (web.get("single_source") or [])[:4]:
+    add("Corroborate %s from a second source" % s.get("name"),
+        "%s rests on %s document(s) from one source. Independent confirmation "
+        "is what a second holder is for." % (s.get("name"), s.get("documents")),
+        pri=2, atomic=True, mins=90)
+
+for d in (web.get("unread") or [])[:4]:
+    add("Read and extract %s" % d.get("title"),
+        "Held but never extracted, so it is invisible to every query above.",
+        pri=3, atomic=True, mins=30)
+
+for c in (web.get("duplicates") or [])[:3]:
+    add('Decide whether "%s" and "%s" are the same'
+        % (c.get("keep_name"), c.get("merge_name")),
+        "Similar names are proposed, never merged. This is a judgement call.",
+        pri=4, atomic=True, mins=15)
+
+# ── otherwise, the standard shape of an investigation ────────────────────────
+# Used when the corpus has nothing to say yet — which is exactly the state a
+# brand new goal starts in.
+if not subtasks:
+    if leaf:
+        add(title or (goal.get("title") or "Investigate"),
+            "Depth limit reached; this is the work itself.", pri=3, atomic=True, mins=120)
+    else:
+        subject = title or goal.get("title") or "the objective"
+        add("Scope: what would answer %s" % subject,
+            "List the specific questions that, answered, would satisfy the "
+            "criteria: %s" % "; ".join(goal.get("criteria") or ["(none recorded)"]),
+            pri=2, mins=45)
+        add("Gather sources for %s" % subject,
+            "Identify and ingest the material. lac doc index / lac doc add.",
+            pri=2, mins=180)
+        add("Extract and index what was gathered",
+            "lac doc extract, then lac web build. Nothing is searchable "
+            "until this has run.", pri=3, atomic=True, mins=30)
+        add("Corroborate the claims that rest on one source",
+            "lac web gaps reports these once the web is built.", pri=3, mins=120)
+        add("Synthesise findings against the criteria",
+            "Record with: lac goal finding <goal> \"…\"", pri=4, mins=90)
+
+print(json.dumps({"atomic": False, "subtasks": subtasks[:12]}))
+PYEOF
+
+exec "$PY" "$PYSRC"
