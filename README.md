@@ -3,8 +3,8 @@
 **A hundred workers. One project. Nothing collides.**
 
 Lacunari reads an entire project — source code, documents, scans, research —
-and turns it into a live map of what exists and a queue of what is missing.
-Engineers, contractors and AI agents then work that queue at the same time, on
+and turns it into a **living roadmap**: what exists, what is missing, and what
+to do next. Engineers, contractors and AI agents work it at the same time, on
 the same repository, without duplicating each other or overwriting each other's
 files.
 
@@ -52,6 +52,50 @@ not the team you have now.
 
 Most teams run both, pointed at the same tree. See
 [docs/VERSIONING.md](docs/VERSIONING.md) for the full overlap.
+
+## The roadmap is derived, not maintained
+
+A roadmap is normally a document somebody keeps up to date until they stop. Here
+it is derived from the project itself, expanded one level at a time against
+what is actually in the tree, and it updates itself as work lands.
+
+```bash
+lac goal add "Ship multi-tenant support" \
+    --criteria "every query scoped to a tenant, with tests" \
+    --depth 3 --budget 40.00
+
+lac goal plan 1        # expand ONE level, grounded in the code
+
+  ○ Ship multi-tenant support
+    ○ Add tenant_id to the 9 tables that lack it        work
+    ○ Scope the 41 queries in core/ that ignore it      work
+    ○ Decide the isolation boundary: RLS or app-level   needs a human
+    ○ Backfill fixtures for the 12 untested paths       work
+
+lac work &  lac work &  lac work &
+```
+
+**Planned one level at a time.** The decomposition at depth 4 depends on what
+depth 2 learned, so leaves are expanded when they are *reached*, with their
+siblings' findings in hand. Work starts before planning ends, and a wrong branch
+is pruned before its subtree exists.
+
+**It grooms itself.** Every derived item carries a stable identity, so when the
+work is genuinely done the item withdraws itself. No backlog triage, and no
+tickets describing a codebase that moved on six weeks ago.
+
+**Status without a status meeting.** Rollups by subtree — open, claimed, blocked
+and shipped per epic or department, with the dollars and human minutes each one
+cost. The report is the database.
+
+**Judgement calls come back to you.** A planner marks what it cannot decide and
+escalates rather than guessing confidently. Humans stay on the decisions, not
+the dispatching.
+
+Every expansion records what the planner was shown and what it returned, so
+*"why is this on the roadmap?"* has an answer. Depth is capped, budget is
+checked **before** expanding, and malformed output is dropped rather than filed.
+Two of the three shipped planners need no model at all.
 
 ## It reports what is not there
 
