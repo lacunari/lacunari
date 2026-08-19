@@ -83,10 +83,17 @@ exists to prove the architecture does not depend on an LLM.
 export LAC_LLM_CMD='claude -p'
 export LAC_LLM_CMD='ollama run llama3'
 export LAC_LLM_CMD='my-company-gateway --model gpt-4o'
+
+# OpenRouter:
+export LAC_LLM_CMD='jq -Rs "{model: env.OPENROUTER_MODEL, messages: [{role: \"user\", content: .}]}" \
+  | curl -s https://openrouter.ai/api/v1/chat/completions \
+      -H "Authorization: Bearer $OPENROUTER_API_KEY" -H "Content-Type: application/json" -d @- \
+  | jq -r ".choices[0].message.content"'
 ```
 
 No SDK, no vendor lock, no key handling in this project — your gateway already
-solved that.
+solved that. OpenRouter is a gateway itself, so it slots into the same
+contract as everything else here: text in on stdin, text out on stdout.
 
 ## Grounding is the point
 
