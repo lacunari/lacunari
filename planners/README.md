@@ -65,7 +65,16 @@ JSON back. It is deliberately model-agnostic:
 export LAC_LLM_CMD='claude -p'
 export LAC_LLM_CMD='ollama run llama3'
 export LAC_LLM_CMD='my-company-gateway --model gpt-4o'
+
+# OpenRouter (or anything else with an OpenAI-shaped chat/completions endpoint):
+export LAC_LLM_CMD='jq -Rs "{model: env.OPENROUTER_MODEL, messages: [{role: \"user\", content: .}]}" \
+  | curl -s https://openrouter.ai/api/v1/chat/completions \
+      -H "Authorization: Bearer $OPENROUTER_API_KEY" -H "Content-Type: application/json" -d @- \
+  | jq -r ".choices[0].message.content"'
 ```
+
+No SDK shipped for it — OpenRouter is itself a gateway, so this is just what
+"your gateway already solved that" looks like when your gateway is OpenRouter.
 
 The prompt asks for JSON and nothing else, validates what comes back, and drops
 malformed subtasks rather than filing them. A planner that files garbage is
