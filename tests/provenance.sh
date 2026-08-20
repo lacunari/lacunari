@@ -41,6 +41,19 @@ lac attest "$T1" --output "$W/scores.csv" --claim "same result, second look" >/d
 eq  "identical output reuses the artefact" "1" "$(q "SELECT count(*) FROM lac_artifacts WHERE hash='$H1';")"
 eq  "but records another attestation"      "2" "$(q "SELECT count(*) FROM lac_attestations WHERE task_id=$T1;")"
 
+suite "--run: attest and verify from one command"
+ok "record by running the method directly" lac attest "$T1" --run "cd $W && ./score.py" --claim "via --run"
+A2="$(q "SELECT max(id) FROM lac_attestations;")"
+eq  "--run's hash matches the file-based attestation" "$H1" "$(q "SELECT output_hash FROM lac_attestations WHERE id=$A2;")"
+eq  "--run stores the command as the method"      "cd $W && ./score.py" "$(q "SELECT method FROM lac_attestations WHERE id=$A2;")"
+eq  "--run marks the attestation exact"           "exact" "$(q "SELECT kind FROM lac_attestations WHERE id=$A2;")"
+LAC_NAME=dave lac verify "$A2" >/dev/null 2>&1
+eq  "a peer reproduces a --run attestation"       "1" "$(q "SELECT count(*) FROM lac_verifications WHERE attestation_id=$A2 AND verdict='reproduced';")"
+deny "--run and --method together are rejected"   lac attest "$T1" --run "true" --method "true" --claim x
+deny "--run and --output together are rejected"   lac attest "$T1" --run "true" --output "$W/scores.csv" --claim x
+deny "a failing --run command is refused"         lac attest "$T1" --run "exit 7" --claim x
+eq  "the failed run left no new attestation"      "3" "$(q "SELECT count(*) FROM lac_attestations WHERE task_id=$T1;")"
+
 suite "BYTES COME BACK"
 lac attest get "$H1" > "$W/roundtrip.csv"
 shell_ok "the artefact round-trips byte-for-byte" "cmp -s '$W/scores.csv' '$W/roundtrip.csv'"

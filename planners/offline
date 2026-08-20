@@ -26,9 +26,11 @@ except Exception:
 node     = ctx.get("node") or {}
 goal     = ctx.get("goal") or {}
 web      = ctx.get("web") or {}
+code     = ctx.get("code") or {}
 depth    = int(ctx.get("depth") or 0)
 maxdepth = int(ctx.get("max_depth") or 4)
 title    = (node.get("title") or "").strip()
+kind     = goal.get("kind") or "research"
 
 subtasks = []
 def add(t, detail="", pri=3, atomic=False, mins=60, requires=None):
@@ -46,36 +48,84 @@ leaf = depth >= maxdepth - 1
 
 # ── what the archive itself says is missing ──────────────────────────────────
 # These are not guesses. Each is a concrete hole a person can be sent at.
-for g in (web.get("timeline_gaps") or [])[:6]:
-    add("Find %s material for %s" % (g.get("name", "the subject"), g.get("year")),
-        "The archive covers %s-%s for %s but holds nothing from %s."
-        % (g.get("from_yr"), g.get("to_yr"), g.get("name"), g.get("year")),
-        pri=2, atomic=True, mins=120)
+# Gated by kind: a software or ops goal that happens to share a database with a
+# document corpus should never be told to corroborate a claim from a second
+# archive — that read the goal correctly once and produced exactly that task
+# against a codebase, which is why 013_code.sql exists.
+if kind == "research":
+    for g in (web.get("timeline_gaps") or [])[:6]:
+        add("Find %s material for %s" % (g.get("name", "the subject"), g.get("year")),
+            "The archive covers %s-%s for %s but holds nothing from %s."
+            % (g.get("from_yr"), g.get("to_yr"), g.get("name"), g.get("year")),
+            pri=2, atomic=True, mins=120)
 
-for s in (web.get("single_source") or [])[:4]:
-    add("Corroborate %s from a second source" % s.get("name"),
-        "%s rests on %s document(s) from one source. Independent confirmation "
-        "is what a second holder is for." % (s.get("name"), s.get("documents")),
-        pri=2, atomic=True, mins=90)
+    for s in (web.get("single_source") or [])[:4]:
+        add("Corroborate %s from a second source" % s.get("name"),
+            "%s rests on %s document(s) from one source. Independent confirmation "
+            "is what a second holder is for." % (s.get("name"), s.get("documents")),
+            pri=2, atomic=True, mins=90)
 
-for d in (web.get("unread") or [])[:4]:
-    add("Read and extract %s" % d.get("title"),
-        "Held but never extracted, so it is invisible to every query above.",
-        pri=3, atomic=True, mins=30)
+    for d in (web.get("unread") or [])[:4]:
+        add("Read and extract %s" % d.get("title"),
+            "Held but never extracted, so it is invisible to every query above.",
+            pri=3, atomic=True, mins=30)
 
-for c in (web.get("duplicates") or [])[:3]:
-    add('Decide whether "%s" and "%s" are the same'
-        % (c.get("keep_name"), c.get("merge_name")),
-        "Similar names are proposed, never merged. This is a judgement call.",
-        pri=4, atomic=True, mins=15)
+    for c in (web.get("duplicates") or [])[:3]:
+        add('Decide whether "%s" and "%s" are the same'
+            % (c.get("keep_name"), c.get("merge_name")),
+            "Similar names are proposed, never merged. This is a judgement call.",
+            pri=4, atomic=True, mins=15)
 
-# ── otherwise, the standard shape of an investigation ────────────────────────
+elif kind == "software":
+    for s in (code.get("suggestions") or [])[:8]:
+        add(s.get("title") or ("Address %s" % s.get("about", "")),
+            s.get("detail", ""), pri=s.get("priority", 3), atomic=True, mins=60)
+
+# ── otherwise, the standard shape of the work ─────────────────────────────────
 # Used when the corpus has nothing to say yet — which is exactly the state a
-# brand new goal starts in.
+# brand new goal starts in, code-indexed or not. The shape of "nothing to say
+# yet" differs by kind: a software goal with no code-gaps view installed still
+# is not a literature review, and pretending it is produced a scope→gather→
+# extract→corroborate→synthesise skeleton for a native tvOS port. See
+# schema/021_goal_kind.sql for why inference alone cannot catch this case.
 if not subtasks:
     if leaf:
-        add(title or (goal.get("title") or "Investigate"),
+        add(title or (goal.get("title") or "Do the work"),
             "Depth limit reached; this is the work itself.", pri=3, atomic=True, mins=120)
+    elif kind == "software":
+        subject = title or goal.get("title") or "the objective"
+        add("Reproduce: pin down %s" % subject,
+            "Get from 'broken' to a specific, repeatable trigger — the exact "
+            "input, command or state that shows the gap.", pri=2, mins=60)
+        add("Isolate the cause",
+            "Narrow the reproduction to the smallest change that still shows "
+            "it, so the fix targets the actual cause and not a symptom.", pri=2, mins=90)
+        add("Implement the fix",
+            "Criteria to satisfy: %s"
+            % "; ".join(goal.get("criteria") or ["(none recorded)"]), pri=3, mins=120)
+        add("Verify the fix against the reproduction",
+            "Confirm the exact trigger from the first task no longer shows "
+            "the gap.", pri=3, atomic=True, mins=45)
+        add("Add a regression guard",
+            "A test, an assertion, or a check that fails the way the original "
+            "bug did — so this does not have to be rediscovered.", pri=4, mins=45)
+    elif kind == "ops":
+        subject = title or goal.get("title") or "the objective"
+        add("Diagnose the current state of %s" % subject,
+            "Establish what is actually true right now, not what is assumed "
+            "to be true — logs, config, running state.", pri=2, mins=60)
+        add("Plan the change",
+            "Criteria to satisfy: %s"
+            % "; ".join(goal.get("criteria") or ["(none recorded)"]), pri=2, mins=45)
+        add("Execute the change",
+            "Make the change. Prefer the smallest step that can be validated "
+            "on its own over one large cutover.", pri=3, mins=90)
+        add("Validate it worked",
+            "Re-check the exact thing diagnosed in the first task, not a "
+            "proxy for it.", pri=3, atomic=True, mins=30)
+        add("Document and hand off",
+            "Record with: lac goal finding <goal> \"…\" — what changed and "
+            "why, for whoever hits this state next.", pri=4, mins=30)
     else:
         subject = title or goal.get("title") or "the objective"
         add("Scope: what would answer %s" % subject,

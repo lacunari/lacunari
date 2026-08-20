@@ -37,8 +37,25 @@ except Exception:
 goal = c.get("goal") or {}
 node = c.get("node") or {}
 remaining = (c.get("max_depth") or 4) - (c.get("depth") or 0)
+kind = goal.get("kind") or "research"
 
-print("""You are decomposing one node of a goal tree for a research fleet.
+FRONTIER_BY_KIND = {
+  "research": "scope the question, gather sources, extract and index, "
+              "corroborate single-source claims, synthesise findings",
+  "software": "reproduce the failure or gap on a specific trigger, isolate "
+              "the cause, implement the fix, verify it against that trigger, "
+              "add a regression guard",
+  "ops":      "diagnose the current state, plan the change, execute it, "
+              "validate the specific thing diagnosed, document the outcome",
+}
+frontier = FRONTIER_BY_KIND.get(kind, FRONTIER_BY_KIND["research"])
+
+print("""You are decomposing one node of a goal tree for a %(kind)s-kind objective.
+
+The natural frontier for a %(kind)s goal is: %(frontier)s. Do not default to a
+literature-review shape (scope/gather/corroborate/synthesise) unless kind is
+research — that shape is wrong for a software or ops goal even when it reads
+fluently.
 
 Return ONLY a JSON object, no prose, no code fence:
 {"atomic": false, "subtasks": [
@@ -51,29 +68,31 @@ Rules:
 - Each must be independently claimable by someone who cannot see this prompt,
   so put the specifics in `detail`, not in shared context.
 - `atomic: true` means it IS the work, not a further question to break down.
-- %d level(s) of decomposition remain. At the last level everything must be
-  atomic, or the tree ends in questions nobody can action.
+- %(remaining)d level(s) of decomposition remain. At the last level everything
+  must be atomic, or the tree ends in questions nobody can action.
 - Ground every subtask in the CONTEXT below. Do not invent sources, documents
   or facts that are not there. A gap in the context is a task to go and look,
   not a licence to guess.
 - If this node is already atomic work, return {"atomic": true, "subtasks": []}.
 
-GOAL: %s
-SUCCESS CRITERIA: %s
+GOAL: %(goal_title)s
+SUCCESS CRITERIA: %(criteria)s
 
-NODE TO DECOMPOSE: %s
-%s
+NODE TO DECOMPOSE: %(node_title)s
+%(node_detail)s
 
 CONTEXT (what the archive currently holds):
-%s""" % (
-  remaining,
-  goal.get("title", "(untitled)"),
-  "; ".join(goal.get("criteria") or ["(none recorded)"]),
-  node.get("title", "(untitled)"),
-  node.get("detail") or "",
-  json.dumps({k: v for k, v in c.items() if k in
-              ("web", "ancestors", "siblings", "findings", "budget")}, indent=2)[:12000],
-))
+%(context)s""" % {
+  "kind": kind,
+  "frontier": frontier,
+  "remaining": remaining,
+  "goal_title": goal.get("title", "(untitled)"),
+  "criteria": "; ".join(goal.get("criteria") or ["(none recorded)"]),
+  "node_title": node.get("title", "(untitled)"),
+  "node_detail": node.get("detail") or "",
+  "context": json.dumps({k: v for k, v in c.items() if k in
+              ("web", "code", "ancestors", "siblings", "findings", "budget")}, indent=2)[:12000],
+})
 PYEOF
 
 printf '%s' "$CTX" | "$PY" "$PROMPTSRC" | eval "$CMD" > "$OUT" 2>/dev/null || {

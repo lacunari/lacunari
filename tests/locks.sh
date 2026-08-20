@@ -178,4 +178,53 @@ eq "one gate, not three" "1" \
 NEXT="$(env LAC_NAME=bob ctask next 2>/dev/null || true)"
 not_contains "the queue does not offer blocked work" "task Y" "$NEXT"
 
+suite "STANDALONE HOLDS: A PATH WITH NO OWNING TASK"
+
+# Ongoing exclusive work, or a shared artefact two different tasks would both
+# regenerate — neither fits "declare paths on a task", so a hold does not need
+# one.
+ok "bob holds a path" env LAC_NAME=bob ctask hold assets/bg.c --lane getv
+eq "it shows up as held"        "1" "$(q "SELECT count(*) FROM lac_v_path_holders WHERE path='assets/bg.c';")"
+eq "with no owning task"        ""  "$(q "SELECT task_id::text FROM lac_v_path_holders WHERE path='assets/bg.c';")"
+deny "carol cannot also hold it" env LAC_NAME=carol ctask hold assets/bg.c --lane getv
+OUT="$(env LAC_NAME=carol ctask hold assets/bg.c --lane getv 2>&1 || true)"
+contains "the refusal names the holder" "bob" "$OUT"
+
+ok "bob refreshes his own hold" env LAC_NAME=bob ctask hold assets/bg.c --lane getv --read
+eq "still exactly one holder" "1" "$(q "SELECT count(*) FROM lac_v_path_holders WHERE path='assets/bg.c';")"
+eq "mode updated in place"    "read" "$(q "SELECT mode FROM lac_path_claims WHERE path='assets/bg.c';")"
+
+ok "bob heartbeats it" env LAC_NAME=bob ctask beat-path assets/bg.c
+deny "carol cannot unhold bobs path" env LAC_NAME=carol ctask unhold assets/bg.c
+ok "bob releases it" env LAC_NAME=bob ctask unhold assets/bg.c
+eq "the path is free again" "0" "$(q "SELECT count(*) FROM lac_v_path_holders WHERE path='assets/bg.c';")"
+deny "unholding it again fails" env LAC_NAME=bob ctask unhold assets/bg.c
+
+suite "STANDALONE HOLDS CONFLICT WITH TASK CLAIMS, NOT JUST EACH OTHER"
+
+# The whole point: a task's declared path and a standalone hold have to see
+# each other through the one view, or this is two lock systems that happen to
+# share a name.
+ok "bob holds a path standalone" env LAC_NAME=bob ctask hold shared/gen.c --lane getv
+ok "a task that also touches it" ctask add build 'regen shared table' 'writes shared/gen.c' 3
+GT="$(q "SELECT id FROM lac_tasks WHERE title='regen shared table';")"
+ok "declared" bash -c "ctask paths $GT shared/gen.c >/dev/null"
+eq "the task is blocked by bobs hold" "f" "$(q "SELECT lac_claimable($GT, 'carol');")"
+eq "and the conflict names it"        "shared/gen.c" "$(q "SELECT path FROM lac_path_conflicts($GT);")"
+deny "carol cannot claim the task either" env LAC_NAME=carol ctask claim "$GT"
+
+ok "bob releases the standalone hold" env LAC_NAME=bob ctask unhold shared/gen.c
+eq "the task is claimable now" "t" "$(q "SELECT lac_claimable($GT, 'carol');")"
+ok "carol claims it" env LAC_NAME=carol ctask claim "$GT"
+# And the reverse: a live task claim on a path blocks a standalone hold on it.
+deny "bob cannot standalone-hold carols live path" env LAC_NAME=bob ctask hold shared/gen.c --lane getv
+q "UPDATE lac_tasks SET state='done' WHERE id=$GT;" >/dev/null
+
+suite "A DEAD HOLDER'S PATH IS REAPED, NOT LEAKED"
+
+ok "bob holds again" env LAC_NAME=bob ctask hold assets/hud.c --lane getv
+q "UPDATE lac_path_claims SET heartbeat_at = now() - interval '3 hours' WHERE path='assets/hud.c';" >/dev/null
+ok "the keeper reaps it" bash -c "LAC_NAME=keeper '$REPO/tasks/lac-keeper.sh' >/dev/null 2>&1"
+eq "the hold is gone" "0" "$(q "SELECT count(*) FROM lac_path_claims WHERE path='assets/hud.c';")"
+
 report

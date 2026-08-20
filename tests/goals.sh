@@ -212,6 +212,35 @@ eq "it produced work" "1" \
 contains "grounded in the real gap" "1943" \
    "$(q "SELECT string_agg(title, ' | ') FROM lac_tasks WHERE goal_id=$G6 AND parent_id IS NOT NULL;")"
 
+suite "GOAL KIND"
+
+# A brand new goal has no corpus for either planner to infer a shape from —
+# --kind is the escape hatch for exactly that cold-start case.
+ok "a software goal" lac goal add "GoldenEye 007 native tvOS port to 100%" \
+     --criteria "boots on tvOS" --kind software
+G7="$(q "SELECT id FROM lac_goals WHERE title='GoldenEye 007 native tvOS port to 100%';")"
+eq "kind was stored"          "software" "$(q "SELECT kind FROM lac_goals WHERE id=$G7;")"
+eq "the root task's lane follows kind, not a hardcoded default" \
+   "software" "$(q "SELECT lane_tag FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NULL;")"
+deny "an unknown kind is rejected" lac goal add "x" --criteria "y" --kind sql-injection
+
+ok "plan the software goal offline" lac goal plan "$G7" --planner "$REPO/planners/offline"
+contains "software gets a reproduce/fix shape, not a literature review" "Reproduce" \
+   "$(q "SELECT string_agg(title, ' | ') FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NOT NULL;")"
+eq "and none of it reads as a research task" "0" \
+   "$(q "SELECT count(*) FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NOT NULL AND title ILIKE 'Scope:%';")"
+eq "subtasks inherit the goal's lane too" "0" \
+   "$(q "SELECT count(*) FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NOT NULL AND lane_tag <> 'software';")"
+
+# --kind on plan corrects a goal created without one, and it sticks.
+ok "an undeclared-kind goal" lac goal add "Migrate mail off the shared IP" --criteria "zero downtime"
+G8="$(q "SELECT id FROM lac_goals WHERE title='Migrate mail off the shared IP';")"
+eq "defaults to research" "research" "$(q "SELECT kind FROM lac_goals WHERE id=$G8;")"
+ok "plan --kind corrects it in place" lac goal plan "$G8" --kind ops --planner "$REPO/planners/offline"
+eq "the correction persisted" "ops" "$(q "SELECT kind FROM lac_goals WHERE id=$G8;")"
+contains "ops gets a diagnose/execute shape" "Diagnose" \
+   "$(q "SELECT string_agg(title, ' | ') FROM lac_tasks WHERE goal_id=$G8 AND parent_id IS NOT NULL;")"
+
 suite "AND THE WORK IS ORDINARY WORK"
 
 # The whole integration story: a planned subtask is a normal task, so every

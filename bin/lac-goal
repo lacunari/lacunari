@@ -2,8 +2,10 @@
 # lac-goal — objectives, decomposed one frontier at a time.
 #
 #   lac goal add "Trace the painting" --criteria "provenance 1939-1945"
+#   lac goal add "..." --kind software|ops   default is research; see docs/GOALS.md
 #   lac goal plan <id>                expand the frontier ONE level
 #   lac goal plan <id> --rounds 3     …repeatedly, still bounded
+#   lac goal plan <id> --kind ops     correct a goal's kind, then plan
 #   lac goal frontier <id>            what may be expanded next
 #   lac goal context <task-id>        the JSON a planner is shown
 #   lac goal tree <id>                the programme so far
@@ -41,7 +43,8 @@ build_context() {
   local tid="$1"
   sq1 "SELECT jsonb_pretty(jsonb_build_object(
     'goal', (SELECT jsonb_build_object('id', g.id, 'title', g.title,
-                     'statement', COALESCE(g.statement,''), 'criteria', to_jsonb(g.criteria))
+                     'statement', COALESCE(g.statement,''), 'criteria', to_jsonb(g.criteria),
+                     'kind', g.kind)
                FROM lac_goals g
                JOIN lac_tasks t ON t.goal_id = g.id WHERE t.id = :'t'::int),
     'node', (SELECT jsonb_build_object('id', t.id, 'title', t.title,
@@ -120,20 +123,25 @@ case "$CMD" in
 
 add)
   TITLE="${1:-}"; shift 2>/dev/null || true
-  [ -z "$TITLE" ] && { echo 'usage: lac goal add "<objective>" [--criteria "..."] [--depth 4] [--budget 5.00]' >&2; exit 1; }
+  [ -z "$TITLE" ] && { echo 'usage: lac goal add "<objective>" [--criteria "..."] [--depth 4] [--budget 5.00] [--kind research|software|ops]' >&2; exit 1; }
   lac_need_name || exit 3
-  CRIT=(); DEPTH=4; BUDGET=""; STATEMENT=""
+  CRIT=(); DEPTH=4; BUDGET=""; STATEMENT=""; KIND="research"
   while [ $# -gt 0 ]; do
     case "$1" in
       --criteria)  CRIT+=("${2:-}"); shift 2 ;;
       --statement) STATEMENT="${2:-}"; shift 2 ;;
       --depth)     DEPTH="${2:-4}"; shift 2 ;;
       --budget)    BUDGET="${2:-}"; shift 2 ;;
+      --kind)      KIND="${2:-}"; shift 2 ;;
       *) shift ;;
     esac
   done
   case "$DEPTH" in ''|*[!0-9]*) DEPTH=4 ;; esac
   [ "$DEPTH" -lt 1 ] && DEPTH=1; [ "$DEPTH" -gt 8 ] && DEPTH=8
+  case "$KIND" in
+    research|software|ops) ;;
+    *) echo "✗ --kind must be research, software or ops (got '$KIND')" >&2; exit 1 ;;
+  esac
   # A goal with no success criteria can never be finished by an agent or checked
   # by a reviewer, and will be expanded until the budget runs out.
   [ "${#CRIT[@]}" -eq 0 ] && printf '  \033[33m! no --criteria given: nothing will be able to tell when this is done\033[0m\n' >&2
@@ -143,19 +151,21 @@ print("{" + ",".join(json.dumps(l.rstrip("\n")) for l in sys.stdin if l.strip())
   BM=""
   [ -n "$BUDGET" ] && BM="$(echo "$BUDGET" | "${PY:-python3}" -c 'import sys; print(int(float(sys.stdin.read().strip())*1000000))' 2>/dev/null || echo "")"
 
-  GID="$(sq1 "INSERT INTO lac_goals (title, statement, criteria, max_depth, budget_micros, created_by, state)
+  GID="$(sq1 "INSERT INTO lac_goals (title, statement, criteria, max_depth, budget_micros, created_by, state, kind)
               VALUES (:'t', NULLIF(:'s',''), :'c'::text[], :'d'::int,
-                      NULLIF(:'b','')::bigint, :'w', 'open')
-              RETURNING id;" -v t="$TITLE" -v s="$STATEMENT" -v c="$CJ" -v d="$DEPTH" -v b="$BM" -v w="$LAC_NAME")" || exit 1
+                      NULLIF(:'b','')::bigint, :'w', 'open', :'k')
+              RETURNING id;" -v t="$TITLE" -v s="$STATEMENT" -v c="$CJ" -v d="$DEPTH" -v b="$BM" -v w="$LAC_NAME" -v k="$KIND")" || exit 1
 
   # The root task IS the goal. Everything hangs off it, so the existing tree,
-  # budget, rollup and reaper machinery applies with no special cases.
+  # budget, rollup and reaper machinery applies with no special cases. Its lane
+  # follows the goal's kind rather than a hardcoded 'research' so a software or
+  # ops goal doesn't get filed into a research lane from the first task on.
   RT="$(sq1 "INSERT INTO lac_tasks (title, detail, lane_tag, priority, raised_by, state, goal_id)
-             VALUES (:'t', NULLIF(:'s',''), 'research', 2, :'w', 'open', :'g'::int)
-             RETURNING id;" -v t="$TITLE" -v s="$STATEMENT" -v w="$LAC_NAME" -v g="$GID")" || exit 1
+             VALUES (:'t', NULLIF(:'s',''), :'k', 2, :'w', 'open', :'g'::int)
+             RETURNING id;" -v t="$TITLE" -v s="$STATEMENT" -v w="$LAC_NAME" -v g="$GID" -v k="$KIND")" || exit 1
   sq1 "UPDATE lac_goals SET root_task_id = :'r'::int WHERE id = :'g'::int;" -v r="$RT" -v g="$GID" >/dev/null
 
-  printf '  goal #%s created, root task #%s\n' "$GID" "$RT"
+  printf '  goal #%s created (%s), root task #%s\n' "$GID" "$KIND" "$RT"
   echo "  expand it:  lac goal plan $GID"
   exit 0 ;;
 
@@ -181,14 +191,15 @@ frontier)
 
 plan)
   G="${1:-}"; shift 2>/dev/null || true
-  [ -z "$G" ] && { echo 'usage: lac goal plan <goal-id> [--rounds N] [--max N] [--planner PATH]' >&2; exit 1; }
+  [ -z "$G" ] && { echo 'usage: lac goal plan <goal-id> [--rounds N] [--max N] [--planner PATH] [--kind research|software|ops]' >&2; exit 1; }
   case "$G" in ''|*[!0-9]*) echo "✗ goal id must be a number" >&2; exit 1 ;; esac
-  ROUNDS=1; MAXNODES=6; PLANNER="${LAC_PLANNER:-$REPO/planners/offline}"
+  ROUNDS=1; MAXNODES=6; PLANNER="${LAC_PLANNER:-$REPO/planners/offline}"; KIND=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --rounds)  ROUNDS="${2:-1}"; shift 2 ;;
       --max)     MAXNODES="${2:-6}"; shift 2 ;;
       --planner) PLANNER="${2:-}"; shift 2 ;;
+      --kind)    KIND="${2:-}"; shift 2 ;;
       *) shift ;;
     esac
   done
@@ -198,6 +209,17 @@ plan)
   [ -x "$PLANNER" ] || { echo "✗ no planner at $PLANNER" >&2; exit 3; }
   [ -z "$PY" ] && { echo "✗ python3 is required to read planner output" >&2; exit 3; }
   lac_need_name || exit 3
+
+  # --kind here corrects a goal's stored kind rather than shadowing it for one
+  # call, so round 2 of the same goal does not silently drift back to whatever
+  # the goal was created with — see schema/021_goal_kind.sql.
+  if [ -n "$KIND" ]; then
+    case "$KIND" in
+      research|software|ops) ;;
+      *) echo "✗ --kind must be research, software or ops (got '$KIND')" >&2; exit 1 ;;
+    esac
+    sq1 "UPDATE lac_goals SET kind = :'k' WHERE id = :'g'::int;" -v g="$G" -v k="$KIND" >/dev/null
+  fi
 
   sq1 "UPDATE lac_goals SET state = 'planning' WHERE id = :'g'::int AND state = 'open';" -v g="$G" >/dev/null
 
@@ -266,7 +288,7 @@ print(json.dumps(out))' 2>/dev/null || echo '[]')"
                                      state, goal_id, parent_id, atomic, requires)
             SELECT e->>'title',
                    NULLIF(e->>'detail',''),
-                   'research',
+                   (SELECT g.kind FROM lac_goals g WHERE g.id = (SELECT goal_id FROM lac_tasks WHERE id = :'t'::int)),
                    (e->>'priority')::int,
                    :'w',
                    'open',

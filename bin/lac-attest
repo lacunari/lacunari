@@ -5,10 +5,18 @@
 #   lac attest <task> --output out.json --method "./score.py data.csv" \
 #                       --inputs data.csv --exact
 #   lac attest <task> --stdin --claim "..."     < some-output
+#   lac attest <task> --run "./score.py data.csv" --inputs data.csv --claim "..."
 #
 #   lac attest show <task|hash>       what was claimed, and who has checked it
 #   lac attest lineage <hash>         what this was derived from
 #   lac attest get <hash> [> file]    the bytes back out
+#
+# --run is --output/--stdin, --method and --exact collapsed into one step: it
+# executes the command itself, hashes what came out on stdout, and records that
+# same command as the method — so what `lac verify` re-runs later is exactly
+# what produced the attested bytes the first time, not a hand-copied duplicate
+# of it. Cannot be combined with --method (there would be two commands and no
+# way to know which one verify should trust) or with --output/--stdin.
 #
 # ── exact vs recorded ────────────────────────────────────────────────────────
 # --exact says the method is DETERMINISTIC: run it again on the same inputs and
@@ -94,19 +102,20 @@ esac
 
 # ── record ───────────────────────────────────────────────────────────────────
 TASK="${1:-}"; shift 2>/dev/null || true
-OUTPUT=""; CLAIM=""; METHOD=""; INPUTS=""; KIND="recorded"; URI=""; MEDIA=""
+OUTPUT=""; CLAIM=""; METHOD=""; INPUTS=""; KIND="recorded"; URI=""; MEDIA=""; RUN=""
 FROM_STDIN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --output)  OUTPUT="${2:-}"; shift 2 ;;
     --stdin)   FROM_STDIN=1; shift ;;
+    --run)     RUN="${2:-}"; shift 2 ;;
     --claim)   CLAIM="${2:-}"; shift 2 ;;
     --method)  METHOD="${2:-}"; shift 2 ;;
     --inputs)  INPUTS="${2:-}"; shift 2 ;;
     --uri)     URI="${2:-}"; shift 2 ;;
     --media)   MEDIA="${2:-}"; shift 2 ;;
     --exact)   KIND="exact"; shift ;;
-    -h|--help) sed -n '2,32p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,38p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -115,6 +124,15 @@ lac_is_int "${TASK:-}" || { echo 'usage: lac attest <task-id> --output <file> --
   || { echo "✗ no task #$TASK" >&2; exit 1; }
 lac_need_name || exit 3
 
+if [ -n "$RUN" ]; then
+  [ -n "$METHOD" ] && {
+    echo "✗ --run already supplies the method — drop --method or drop --run" >&2; exit 1; }
+  [ "$FROM_STDIN" = 1 ] || [ -n "$OUTPUT" ] && {
+    echo "✗ --run produces its own output — drop --output/--stdin or drop --run" >&2; exit 1; }
+  METHOD="$RUN"
+  KIND="exact"
+fi
+
 if [ "$KIND" = "exact" ] && [ -z "$METHOD" ]; then
   echo "✗ --exact promises the result is re-derivable, so it needs --method" >&2
   echo "  (without a method there is nothing for anyone to re-run)" >&2
@@ -122,13 +140,25 @@ if [ "$KIND" = "exact" ] && [ -z "$METHOD" ]; then
 fi
 
 TMP="$(mktemp)"; trap 'rm -f "$TMP"' EXIT
-if [ "$FROM_STDIN" = 1 ]; then
+if [ -n "$RUN" ]; then
+  ERRF="$(mktemp)"; trap 'rm -f "$TMP" "$ERRF"' EXIT
+  RUNNER=(); command -v timeout >/dev/null 2>&1 && RUNNER=(timeout "${LAC_VERIFY_TIMEOUT:-300}")
+  set +e
+  "${RUNNER[@]}" bash -c "$RUN" > "$TMP" 2>"$ERRF"
+  RC=$?
+  set -e
+  if [ "$RC" -ne 0 ]; then
+    echo "✗ --run command exited $RC:" >&2
+    head -c 400 "$ERRF" >&2
+    exit 1
+  fi
+elif [ "$FROM_STDIN" = 1 ]; then
   cat > "$TMP"
 elif [ -n "$OUTPUT" ]; then
   [ -f "$OUTPUT" ] || { echo "✗ no such file: $OUTPUT" >&2; exit 1; }
   cp "$OUTPUT" "$TMP"
 else
-  echo "✗ give me the output: --output <file> or --stdin" >&2; exit 1
+  echo "✗ give me the output: --output <file>, --stdin, or --run \"cmd\"" >&2; exit 1
 fi
 
 SIZE="$(wc -c < "$TMP" | tr -d ' ')"
