@@ -60,6 +60,46 @@ eq "lac_v_bus_findings lists it"  "1" "$(q "SELECT count(*) FROM lac_v_bus_findi
 # ahead of the fileless finding which has no severity at all.
 eq "and orders critical first"    "double-swap on concurrent regen" "$(q "SELECT msg FROM lac_v_bus_findings LIMIT 1;")"
 
+suite "A CLI NEWER THAN THE DEPLOYED SCHEMA DEGRADES CLEARLY, NOT RAW"
+
+# Build a database applied only through 020 — the exact shape of a fleet that
+# pulled a newer lac but hasn't re-run migrations yet. Plain chat must survive
+# this; only the columns 023 adds should ever be the reason something fails,
+# and it should say so rather than hand back a raw Postgres column error.
+BEHIND_ADMIN="${LAC_TEST_DSN%/*}"
+psql "$LAC_TEST_DSN" -qc "DROP DATABASE IF EXISTS lac_test_behind;" >/dev/null 2>&1
+psql "$LAC_TEST_DSN" -qc "CREATE DATABASE lac_test_behind;" >/dev/null 2>&1
+BEHIND_DSN="$BEHIND_ADMIN/lac_test_behind"
+for f in core.sql 002_fleet.sql 003_scale.sql 004_reconcile.sql 005_effort.sql \
+         006_integrate.sql 007_provenance.sql 008_library.sql 009_federation.sql \
+         010_facets.sql 011_web.sql 012_goals.sql 013_code.sql 014_withdraw.sql \
+         015_lines.sql 016_locks.sql 017_forks.sql 018_changes.sql 019_merge.sql \
+         020_land_locks.sql; do
+  _apply "$BEHIND_DSN" "$REPO/schema/$f" || { echo "✗ setup: $f failed to apply" >&2; exit 1; }
+done
+
+SAVED_DSN="$LAC_DSN"; export LAC_DSN="$BEHIND_DSN"
+ok "plain csend still works on a behind schema" csend "#general" "hello, this should still work"
+contains "plain cread still works" "hello, this should still work" "$(cread)"
+shell_ok "plain cread --json still works" "cread --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+deny "structured csend fails instead of crashing" csend "#getv" --file "src/bg.c" --severity critical "broke"
+OUT="$(csend "#getv" --file "src/bg.c" --severity critical "broke" 2>&1 || true)"
+contains "and names the actual migration to run" "023_bus_findings.sql" "$OUT"
+not_contains "never a raw postgres column error" "column \"is_finding\" does not exist" "$OUT"
+deny "cread --findings fails the same clear way" cread --findings
+DOC="$(lac doctor 2>&1)"
+contains "lac doctor sees the gap too" "bus findings (023_bus_findings.sql)" "$DOC"
+contains "and reports what this CLI ships" "CLI ships" "$DOC"
+
+for f in 021_goal_kind.sql 022_path_claims.sql 023_bus_findings.sql \
+         024_validated_attestations.sql 025_finding_contradictions.sql; do
+  _apply "$BEHIND_DSN" "$REPO/schema/$f" || { echo "✗ setup: $f failed to apply" >&2; exit 1; }
+done
+ok "structured csend works once the schema catches up" \
+   csend "#getv" --file "src/bg.c" --severity critical "broke"
+contains "doctor reads all installed once caught up" "all installed" "$(lac doctor 2>&1)"
+export LAC_DSN="$SAVED_DSN"
+
 suite "TASK QUEUE"
 out="$(ctask add research "first task" "some detail" 3)"
 contains "ctask add reports an id" "#1" "$out"

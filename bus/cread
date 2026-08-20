@@ -16,6 +16,12 @@ while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *
 lac_parse_flags "$@"
 set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
 
+# See csend for why this is a column check, not to_regclass: lac_messages
+# predates 023_bus_findings.sql, so the table always exists — only the
+# columns tell you whether the CLI is ahead of the deployed schema.
+HAS_FINDING_COLS=1
+lac_column_exists lac_messages is_finding || HAS_FINDING_COLS=0
+
 FINDINGS=0; SEVERITY=""; FILE=""; REST=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -26,6 +32,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 set -- ${REST[@]+"${REST[@]}"}
+
+if [ "$FINDINGS" = 1 ] && [ "$HAS_FINDING_COLS" = 0 ]; then
+  echo "✗ --findings/--severity/--file need columns schema/023_bus_findings.sql adds — apply it:" >&2
+  echo "    psql \"\$LAC_DSN\" -f schema/023_bus_findings.sql" >&2
+  echo "  (run \`lac doctor\` to see everything the schema is behind on)" >&2
+  exit 3
+fi
 
 CH=""
 if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; shift; fi
@@ -45,12 +58,16 @@ fi
 ORDER="id"
 [ "$FINDINGS" = 1 ] && ORDER="CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, id"
 
-# Plain chat stays exactly the five columns it always was. The severity/file
-# columns only earn their width when you asked to look at findings — otherwise
-# every ordinary message would carry two columns of blank.
-if [ "${LAC_JSON:-0}" = 1 ]; then
+# Plain chat stays exactly the five columns it always was — in JSON too, so a
+# schema behind on 023 doesn't take plain --json down with the findings
+# columns it never asked for. The severity/file columns only earn their width
+# when you asked to look at findings.
+if [ "${LAC_JSON:-0}" = 1 ] && [ "$HAS_FINDING_COLS" = 1 ]; then
   sqj "SELECT id, at, sender, channel, is_finding, severity, file, msg
          FROM lac_messages WHERE $WHERE ORDER BY $ORDER" \
+      -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY"
+elif [ "${LAC_JSON:-0}" = 1 ]; then
+  sqj "SELECT id, at, sender, channel, msg FROM lac_messages WHERE $WHERE ORDER BY $ORDER" \
       -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY"
 elif [ "$FINDINGS" = 1 ]; then
   sq "SELECT id, to_char(at,'HH24:MI:SS') AS t, sender, channel,

@@ -135,3 +135,14 @@ EOF
 
 # is_int — argument validation for anything that reaches SQL as a bare number.
 lac_is_int() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+
+# column_exists — for a migration that ALTERs an existing table rather than
+# adding a new one (021_goal_kind.sql, 023_bus_findings.sql), to_regclass on a
+# relation can't tell you the column landed. A CLI newer than the deployed
+# schema surfaced as a raw "column does not exist" from Postgres instead of
+# "apply migration N" — this is the check that lets a caller tell the
+# difference before it ever reaches SQL.
+lac_column_exists() {  # table column
+  [ -n "$(sq1 "SELECT 1 FROM information_schema.columns
+                WHERE table_name = :'t' AND column_name = :'c';" -v t="$1" -v c="$2" 2>/dev/null)" ]
+}

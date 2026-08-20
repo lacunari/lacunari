@@ -108,6 +108,13 @@ case "$CMD" in
       echo "    ✗ cannot reach the database"; exit 1
     fi
     printf '    server     postgres %s\n' "$(sq1 'SHOW server_version;')"
+    # What this CLI checkout ships vs. what got applied. A CLI newer than the
+    # deployed schema used to surface as a raw Postgres "column does not
+    # exist" on the first command that touched a new column — telling you a
+    # command number is worse than telling you which file to run.
+    CLI_MAX="$(cd "$REPO/schema" 2>/dev/null && ls [0-9]*.sql 2>/dev/null \
+                 | sed -E 's/^([0-9]+)_.*/\1/' | sort -n | tail -1)"
+    printf '    CLI ships  through %s (this checkout: %s)\n' "${CLI_MAX:-?}" "$REPO"
     # Report what is MISSING rather than a count against a number that changes
     # with every migration.
     MISSING="$(sq1 "SELECT COALESCE(string_agg(t, ', '), '') FROM unnest(ARRAY[
@@ -144,6 +151,19 @@ case "$CMD" in
                        ('contradictions', 'lac_v_goal_contradictions', '025_finding_contradictions.sql')
                      ) AS v(name, rel, file)
                     WHERE to_regclass('public.' || rel) IS NULL;")"
+    # 021 and 024 alter an existing table rather than add one, so they have no
+    # relation for the VALUES-list check above to key on and were silently
+    # reporting "all installed" even when missing — a false all-clear on the
+    # exact two migrations most likely to be the gap, since they're column,
+    # not table, changes.
+    COL_MISSING=""
+    lac_column_exists lac_goals kind || COL_MISSING="goal kind (021_goal_kind.sql)"
+    if [ -z "$(sq1 "SELECT 1 FROM pg_constraint
+                      WHERE conname = 'lac_attestations_kind'
+                        AND pg_get_constraintdef(oid) LIKE '%validated%';" 2>/dev/null)" ]; then
+      COL_MISSING="${COL_MISSING:+$COL_MISSING, }validated attestations (024_validated_attestations.sql)"
+    fi
+    [ -n "$COL_MISSING" ] && LAYERS="${LAYERS:+$LAYERS$(printf '\n               ')}$COL_MISSING"
     printf '    layers     %s\n' "$([ -z "$LAYERS" ] && echo 'all installed' || echo "not installed:")"
     [ -n "$LAYERS" ] && printf '               %s\n' "$LAYERS"
     # 020 redefines a function rather than adding a table, so presence has to be
