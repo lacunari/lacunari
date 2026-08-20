@@ -62,7 +62,7 @@ what is actually in the tree, and it updates itself as work lands.
 ```bash
 lac goal add "Ship multi-tenant support" \
     --criteria "every query scoped to a tenant, with tests" \
-    --depth 3 --budget 40.00
+    --depth 3 --budget 40.00 --kind software
 
 lac goal plan 1        # expand ONE level, grounded in the code
 
@@ -202,7 +202,7 @@ See [docs/VERSIONING.md](docs/VERSIONING.md) for the full map of what overlaps.
 lac doc index . --source my-repo            # read the codebase
 lac doc extract && lac web build          # map it
 lac web gaps                                # what is unfinished
-lac goal add "Ship multi-tenant support"    # state the objective once
+lac goal add "Ship multi-tenant support" --kind software  # state the objective once
 lac work                                    # agents drain the board — no "keep going"
 ```
 
@@ -211,7 +211,7 @@ the database: a shell script, an MCP client, a `psql` session. Your Claude
 agents, someone's local Llama, a GPT worker, the contractor in Lisbon, and you —
 same board, different vendors, no sandbox.
 
-> **19 migrations · 20 commands · 23 test suites · CI on Postgres 14/16/17 ·
+> **21 migrations · 20 commands · 23 test suites · CI on Postgres 14/16/17 ·
 > macOS, Ubuntu, Linux Mint.** Runs unattended: a keeper reclaims dead agents'
 > work, budgets stop runaway spend, and Postgres is the only moving part.
 

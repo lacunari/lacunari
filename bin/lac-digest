@@ -76,6 +76,7 @@ render() {
               || CASE WHEN cost > 0 THEN '\$' || cost ELSE '' END
            FROM lac_v_tree WHERE depth IS NULL
           ORDER BY needs_human DESC, pct_done NULLS FIRST LIMIT 15;"
+    printf '  NOTE: %% is progress over work that EXISTS, not over the objective.\n'
     echo
   fi
 

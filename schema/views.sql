@@ -196,6 +196,10 @@ SELECT
   n.id, n.title, n.lane, n.state, n.owner, n.depth,
   a.total AS descendants,
   a.done, a.open, a.claimed, a.blocked, a.ready, a.workers,
+  -- Percentage of the subtree that EXISTS, not of the work as a whole — same
+  -- caveat as lac_v_goal_status.pct_of_known_work (schema/012_goals.sql). At
+  -- low descendant counts a couple of filed tasks reads as real progress when
+  -- it's really just a fraction of what hasn't been decomposed yet.
   CASE WHEN a.total > 0 THEN round(100.0 * a.done / a.total, 1) END AS pct_done,
   a.top_priority,
   a.last_activity,

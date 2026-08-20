@@ -212,6 +212,66 @@ eq "it produced work" "1" \
 contains "grounded in the real gap" "1943" \
    "$(q "SELECT string_agg(title, ' | ') FROM lac_tasks WHERE goal_id=$G6 AND parent_id IS NOT NULL;")"
 
+suite "GOAL KIND"
+
+# A brand new goal has no corpus for either planner to infer a shape from —
+# --kind is the escape hatch for exactly that cold-start case.
+ok "a software goal" lac goal add "GoldenEye 007 native tvOS port to 100%" \
+     --criteria "boots on tvOS" --kind software
+G7="$(q "SELECT id FROM lac_goals WHERE title='GoldenEye 007 native tvOS port to 100%';")"
+eq "kind was stored"          "software" "$(q "SELECT kind FROM lac_goals WHERE id=$G7;")"
+eq "the root task's lane follows kind, not a hardcoded default" \
+   "software" "$(q "SELECT lane_tag FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NULL;")"
+deny "an unknown kind is rejected" lac goal add "x" --criteria "y" --kind sql-injection
+
+ok "plan the software goal offline" lac goal plan "$G7" --planner "$REPO/planners/offline"
+contains "software gets a reproduce/fix shape, not a literature review" "Reproduce" \
+   "$(q "SELECT string_agg(title, ' | ') FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NOT NULL;")"
+eq "and none of it reads as a research task" "0" \
+   "$(q "SELECT count(*) FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NOT NULL AND title ILIKE 'Scope:%';")"
+eq "subtasks inherit the goal's lane too" "0" \
+   "$(q "SELECT count(*) FROM lac_tasks WHERE goal_id=$G7 AND parent_id IS NOT NULL AND lane_tag <> 'software';")"
+
+# --kind on plan corrects a goal created without one, and it sticks.
+ok "an undeclared-kind goal" lac goal add "Migrate mail off the shared IP" --criteria "zero downtime"
+G8="$(q "SELECT id FROM lac_goals WHERE title='Migrate mail off the shared IP';")"
+eq "defaults to research" "research" "$(q "SELECT kind FROM lac_goals WHERE id=$G8;")"
+ok "plan --kind corrects it in place" lac goal plan "$G8" --kind ops --planner "$REPO/planners/offline"
+eq "the correction persisted" "ops" "$(q "SELECT kind FROM lac_goals WHERE id=$G8;")"
+contains "ops gets a diagnose/execute shape" "Diagnose" \
+   "$(q "SELECT string_agg(title, ' | ') FROM lac_tasks WHERE goal_id=$G8 AND parent_id IS NOT NULL;")"
+
+suite "CONTRADICTIONS ARE A STATE, NOT A MESSAGE TO NOTICE"
+
+ok "a goal to disagree about" lac goal add "Where does the relocation happen" --criteria "one clear duty"
+G9="$(q "SELECT id FROM lac_goals WHERE title='Where does the relocation happen';")"
+ok "one agent's finding" env LAC_NAME=alice lac goal finding "$G9" "sched.c owns it, three duties in one handler"
+F1="$(q "SELECT id FROM lac_findings WHERE goal_id=$G9 AND by_whom='alice';")"
+ok "a second agent's contradicting finding" \
+   env LAC_NAME=bob lac goal finding "$G9" "the port never wired retrace at all" --contradicts "$F1"
+F2="$(q "SELECT id FROM lac_findings WHERE goal_id=$G9 AND by_whom='bob';")"
+eq "the contradiction is stored"      "$F1" "$(q "SELECT contradicts_id FROM lac_findings WHERE id=$F2;")"
+eq "and shows up as unresolved"       "1"   "$(q "SELECT count(*) FROM lac_v_goal_contradictions WHERE goal_id=$G9;")"
+contains "goal status surfaces it" "unresolved contradictions" "$(lac goal status "$G9" 2>&1)"
+contains "and status names both findings" "$F2" "$(lac goal status "$G9" 2>&1)"
+
+# A third agent settles it — both were partly right, but one is the record now.
+ok "a third finding refutes neither, just adds detail" \
+   env LAC_NAME=carol lac goal finding "$G9" "both: the handler had three duties, the port did none"
+ok "bob's finding turns out to be the incomplete one" env LAC_NAME=carol lac goal refute "$F2" "only one of three duties named"
+eq "confidence updated"               "refuted" "$(q "SELECT confidence FROM lac_findings WHERE id=$F2;")"
+eq "the pair drops out on its own"    "0" "$(q "SELECT count(*) FROM lac_v_goal_contradictions WHERE goal_id=$G9;")"
+NOSTATUS="$(lac goal status "$G9" 2>&1)"
+not_contains "status stops flagging it" "unresolved contradictions" "$NOSTATUS"
+
+deny "refuting an unknown finding fails" lac goal refute 999999
+ok "corroborate is the other direction" env LAC_NAME=dana lac goal corroborate "$F1" "confirmed independently"
+eq "confidence updated the other way" "corroborated" "$(q "SELECT confidence FROM lac_findings WHERE id=$F1;")"
+
+CT="$(q "SELECT root_task_id FROM lac_goals WHERE id=$G9;")"
+CTX="$(lac goal context "$CT" 2>&1)"
+contains "the context pack carries contradicts_id to the planner" "contradicts_id" "$CTX"
+
 suite "AND THE WORK IS ORDINARY WORK"
 
 # The whole integration story: a planned subtask is a normal task, so every

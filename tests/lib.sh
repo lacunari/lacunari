@@ -114,6 +114,11 @@ lac_test_db() {
   _apply "$dsn" "$REPO/schema/018_changes.sql" || return 1
   _apply "$dsn" "$REPO/schema/019_merge.sql" || return 1
   _apply "$dsn" "$REPO/schema/020_land_locks.sql" || return 1
+  _apply "$dsn" "$REPO/schema/021_goal_kind.sql" || return 1
+  _apply "$dsn" "$REPO/schema/022_path_claims.sql" || return 1
+  _apply "$dsn" "$REPO/schema/023_bus_findings.sql" || return 1
+  _apply "$dsn" "$REPO/schema/024_validated_attestations.sql" || return 1
+  _apply "$dsn" "$REPO/schema/025_finding_contradictions.sql" || return 1
   printf '%s' "$dsn"
 }
 

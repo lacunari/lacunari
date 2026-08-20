@@ -15,6 +15,9 @@
 #   ctask release <id> [why]     give back a claim you cannot finish
 #   ctask partial <id> "…"       record what got done, file the rest
 #   ctask paths <id> <path...>   declare what a task will touch (locks it)
+#   ctask hold <path> [--lane]   claim a path with no owning task
+#   ctask unhold <path>          release a standalone hold
+#   ctask beat-path <path>       heartbeat a standalone hold
 #   ctask holds                  who is holding which path right now
 #   ctask claim <id>                                  atomic claim
 #   ctask beat  <id>                                  heartbeat while working
@@ -258,10 +261,73 @@ case "$CMD" in
     exit 0 ;;
 
   holds)
-    # Who is holding what, right now.
+    # Who is holding what, right now — task-declared paths and standalone
+    # holds together (a standalone hold shows task as blank).
     sq "SELECT path, mode, task_id AS task, owner, left(title, 40) AS working_on
           FROM lac_v_path_holders ORDER BY path;"
     exit 0 ;;
+
+  hold)
+    # Claim a path with no owning task — for a long edit session that outlives
+    # any one task, or a shared artefact two different tasks would both
+    # regenerate. Exclusive regardless of --read/--write: unlike a task's
+    # declared paths, a standalone hold does not let readers coexist — see
+    # schema/022_path_claims.sql for why.
+    #   ctask hold assets/bg.c --lane getv
+    P="${1:-}"; shift 2>/dev/null || true
+    [ -z "$P" ] && { echo 'usage: ctask hold <path> [--read|--write] [--lane <lane>]' >&2; exit 1; }
+    lac_need_name || exit 3
+    [ -n "$(sq1 "SELECT to_regclass('public.lac_path_claims');" 2>/dev/null)" ] || {
+      echo "✗ standalone holds are not installed. Apply once:" >&2
+      echo "    psql \"\$LAC_DSN\" -f schema/022_path_claims.sql" >&2; exit 3; }
+    MODE="write"; LANE="general"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --read)  MODE="read";  shift ;;
+        --write) MODE="write"; shift ;;
+        --lane)  LANE="${2:-general}"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    OUT="$(sq1 "INSERT INTO lac_path_claims (path, owner, mode, lane_tag)
+                SELECT :'p', :'o', :'m', :'l'
+                 WHERE NOT EXISTS (SELECT 1 FROM lac_v_path_holders h
+                                     WHERE h.path = :'p' AND h.owner <> :'o')
+                ON CONFLICT (path) DO UPDATE
+                   SET mode = excluded.mode, lane_tag = excluded.lane_tag, heartbeat_at = now()
+                 WHERE lac_path_claims.owner = excluded.owner
+             RETURNING path;" -v p="$P" -v o="$LAC_NAME" -v m="$MODE" -v l="$LANE")"
+    if [ -n "$OUT" ]; then
+      printf '✓ holding %s (%s, lane %s)\n' "$P" "$MODE" "$LANE"
+      exit 0
+    fi
+    HELD="$(sq1 "SELECT owner || CASE WHEN task_id IS NOT NULL THEN ' on #' || task_id ELSE '' END
+                   FROM lac_v_path_holders WHERE path = :'p' AND owner <> :'o';" -v p="$P" -v o="$LAC_NAME")"
+    echo "✗ $P is already held by ${HELD:-someone} — it becomes claimable when they release it" >&2
+    exit 1 ;;
+
+  unhold)
+    P="${1:-}"
+    [ -z "$P" ] && { echo 'usage: ctask unhold <path>' >&2; exit 1; }
+    lac_need_name || exit 3
+    OUT="$(sq1 "DELETE FROM lac_path_claims WHERE path = :'p' AND owner = :'o' RETURNING path;" \
+               -v p="$P" -v o="$LAC_NAME")"
+    if [ -n "$OUT" ]; then echo "✓ released hold on $P"; exit 0; fi
+    HOLDER="$(sq1 "SELECT owner FROM lac_path_claims WHERE path = :'p';" -v p="$P" 2>/dev/null)"
+    if [ -n "$HOLDER" ]; then
+      echo "✗ $P is held by $HOLDER, not you" >&2
+    else
+      echo "✗ no standalone hold on $P" >&2
+    fi
+    exit 1 ;;
+
+  beat-path)
+    P="${1:-}"
+    [ -z "$P" ] && { echo 'usage: ctask beat-path <path>' >&2; exit 1; }
+    OUT="$(sq1 "UPDATE lac_path_claims SET heartbeat_at = now()
+                 WHERE path = :'p' AND owner = :'o' RETURNING path;" -v p="$P" -v o="${LAC_NAME:-}")"
+    [ -n "$OUT" ] && echo "✓ beat hold on $P" || { echo "✗ no hold on $P owned by you" >&2; exit 1; }
+    ;;
 
   ext)
     # Resolve an upstream id to a task id. Any connector doing a second pass —

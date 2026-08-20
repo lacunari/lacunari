@@ -103,6 +103,16 @@ else
   ok "three-way merge applied (lineage, ancestors, reconciliation)"
   PSQL -q -f "$REPO/schema/020_land_locks.sql" >/dev/null
   ok "land locks applied (a changeset cannot bypass a claim)"
+  PSQL -q -f "$REPO/schema/021_goal_kind.sql" >/dev/null
+  ok "goal kind applied (a cold-start goal can say what shape of work it is)"
+  PSQL -q -f "$REPO/schema/022_path_claims.sql" >/dev/null
+  ok "standalone path claims applied (hold a path with no owning task)"
+  PSQL -q -f "$REPO/schema/023_bus_findings.sql" >/dev/null
+  ok "bus findings applied (structured severity/file on lac say)"
+  PSQL -q -f "$REPO/schema/024_validated_attestations.sql" >/dev/null
+  ok "validated attestations applied (attest a patch, verify by applying it)"
+  PSQL -q -f "$REPO/schema/025_finding_contradictions.sql" >/dev/null
+  ok "finding contradictions applied (disagreement is a state, not a message to notice)"
   PSQL -q -f "$REPO/schema/views.sql" >/dev/null
   ok "reporting views applied (cboard + docs/INTEGRATING.md)"
 fi

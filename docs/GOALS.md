@@ -40,6 +40,35 @@ lac goal tree 1
 lac work                     # the fleet starts on it
 ```
 
+## Kind: what "the natural next step" means
+
+A research goal's default frontier — scope, gather, corroborate, synthesise —
+is wrong for a goal about code or infrastructure, and a brand new goal has no
+corpus yet for either planner to infer that from (§ [Grounding is the
+point](#grounding-is-the-point), below, only works once there's a corpus to
+ground in). `--kind` says which shape applies, once, up front:
+
+```bash
+lac goal add "GoldenEye 007 native tvOS port to 100%" \
+  --criteria "boots on tvOS" --criteria "no regressions vs upstream" \
+  --kind software
+
+lac goal add "Migrate mail off the shared IP" --criteria "zero downtime" --kind ops
+```
+
+| kind | default frontier |
+|---|---|
+| `research` (default) | scope → gather sources → extract & index → corroborate → synthesise |
+| `software` | reproduce → isolate the cause → fix → verify against the reproduction → regression-guard |
+| `ops` | diagnose the current state → plan the change → execute → validate → document |
+
+`kind` only shapes the *fallback* used once a node has nothing more specific to
+say — `planners/offline` still reads `web.*`/`code.*` gap data first wherever
+it exists, exactly as before. It's stored on the goal (`lac_goals.kind`), so
+every round of `lac goal plan` sees it without repeating the flag. Get it
+wrong at `add` time, or need to correct an older goal: `lac goal plan <id>
+--kind software` updates it in place before planning.
+
 ```
 ○ Establish what happened to Portrait of a Young Man         |  1 |
   ○ Find Portrait of a Young Man material for 1943           |  3 | work
@@ -114,6 +143,18 @@ lac goal finding 1 "The 1943 registers were destroyed in transit" --doc <hash>
 Findings go into the next context pack. Without them the fleet re-asks the same
 question forever — and *with* them, each round of work makes the next round
 better informed. That loop is the reason to build the web before the planner.
+
+Two branches sometimes learn opposite things — that took a third agent and
+hours to catch once, because nothing surfaced the disagreement:
+
+```bash
+lac goal finding 1 "the port never wired retrace at all" --contradicts 4
+```
+
+`lac goal status` lists it under unresolved contradictions until someone
+settles it — `lac goal refute <id>` or `lac goal corroborate <id>` — which
+also updates the finding's `confidence`, so a contradiction resolving is the
+same fact whether you're reading `lac_findings` or `lac_v_goal_contradictions`.
 
 ## What stops a runaway
 

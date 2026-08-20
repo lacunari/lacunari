@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
 # lac-verify — check someone else's result by re-deriving it.
 #
-#   lac verify <attestation-id>     re-run the method, compare the hashes
+#   lac verify <attestation-id>     re-run (or re-apply) the method, check it
 #   lac verify --task <id>          every attestation on a task
 #   lac verify --all                everything re-derivable that you have not checked
 #   lac verify status               what has been checked, and by how many peers
 #
 # This is the point of the whole provenance layer. An attestation says "I got
-# this answer, by this method, from these inputs." Verification runs the method
-# again somewhere else and compares the output byte for byte.
+# this answer, by this method, from these inputs." Verification checks that
+# claim somewhere else — HOW depends on kind:
+#
+#   kind=exact       METHOD is re-run from scratch; its stdout is hashed and
+#                     compared byte-for-byte against the stored hash.
+#   kind=validated    METHOD is run AGAINST the stored artifact (on stdin, and
+#                     at $LAC_ARTIFACT as a path) — a patch applied, a config
+#                     checked, a migration dry-run — and its EXIT CODE decides,
+#                     not its output bytes.
+#   kind=recorded     nothing to check; always unverifiable.
 #
 # Three verdicts, recorded permanently:
 #
-#   reproduced     same bytes. The claim now has an independent confirmation.
-#   differs        different bytes. The attestation is marked DISPUTED — which
-#                  is information, not an accusation: a method can be
-#                  non-deterministic, environment-dependent, or simply wrong.
-#   unverifiable   could not run it (missing inputs, no method, kind=recorded).
+#   reproduced     bytes matched (exact), or the check passed (validated). The
+#                  claim now has an independent confirmation.
+#   differs        bytes didn't match (exact), or the check failed (validated).
+#                  The attestation is marked DISPUTED — which is information,
+#                  not an accusation: a method can be non-deterministic,
+#                  environment-dependent, or simply wrong.
+#   unverifiable   could not run it (missing inputs, no method, kind=recorded,
+#                  or a validated artifact stored only by external uri).
 #                  Never counted for or against.
 #
 # ⚠ Verification RUNS THE RECORDED METHOD as a shell command. Only verify
@@ -60,7 +71,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --task) TASK="${2:-}"; shift 2 ;;
     --all)  ALL=1; shift ;;
-    -h|--help) sed -n '2,26p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) IDS="${IDS:+$IDS,}$1"; shift ;;
   esac
 done
@@ -70,10 +81,11 @@ if [ -n "$TASK" ]; then
   lac_is_int "$TASK" || { echo "✗ --task needs an id" >&2; exit 1; }
   ROWS="$(sq1 "SELECT id FROM lac_attestations WHERE task_id = :t ORDER BY id;" -v t="$TASK")"
 elif [ "$ALL" = 1 ]; then
-  # Only what is worth trying: exact, with a method, that this verifier has not
-  # already checked. Re-running your own verification proves nothing new.
+  # Only what is worth trying: exact or validated, with a method, that this
+  # verifier has not already checked. Re-running your own verification proves
+  # nothing new.
   ROWS="$(sq1 "SELECT a.id FROM lac_attestations a
-                WHERE a.kind = 'exact' AND a.method IS NOT NULL
+                WHERE a.kind IN ('exact','validated') AND a.method IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM lac_verifications v
                                    WHERE v.attestation_id = a.id AND v.verifier = :'me')
                 ORDER BY a.id;" -v me="$LAC_NAME")"
@@ -102,7 +114,7 @@ while read -r AID; do
         -v i="$AID" -v me="$LAC_NAME" -v v="$1" -v o="${2:-}" -v d="${3:-}" >/dev/null
   }
 
-  if [ "$KIND" != "exact" ]; then
+  if [ "$KIND" != "exact" ] && [ "$KIND" != "validated" ]; then
     printf '  ? #%-4s %-14s recorded, not re-derivable — nothing to re-run\n' "$AID" "$AGENT"
     record unverifiable "" "attestation is kind=recorded"
     SKIP=$((SKIP+1)); continue
@@ -111,6 +123,41 @@ while read -r AID; do
     printf '  ? #%-4s %-14s no method recorded\n' "$AID" "$AGENT"
     record unverifiable "" "no method recorded"
     SKIP=$((SKIP+1)); continue
+  fi
+
+  if [ "$KIND" = "validated" ]; then
+    # Not a re-derivation: METHOD is run AGAINST the stored artifact, and the
+    # exit code is the verdict — the validating command's own stdout is not
+    # the thing being reproduced, so there is nothing to hash-compare here.
+    URI="$(sq1 "SELECT uri FROM lac_artifacts WHERE hash = :'h';" -v h="$EXPECTED" 2>/dev/null)"
+    if [ -n "$URI" ]; then
+      printf '  ? #%-4s %-14s artefact is stored externally — cannot fetch to validate\n' "$AID" "$AGENT"
+      record unverifiable "" "artifact stored externally: $URI"
+      SKIP=$((SKIP+1)); continue
+    fi
+    ART="$(mktemp)"; ERRF="$(mktemp)"
+    sq1 "SELECT encode(content, 'base64') FROM lac_artifacts WHERE hash = :'h';" -v h="$EXPECTED" \
+      | tr -d '\n' | base64 --decode > "$ART" 2>/dev/null
+
+    RUNNER=(); command -v timeout >/dev/null 2>&1 && RUNNER=(timeout "$TIMEOUT")
+    set +e
+    LAC_ARTIFACT="$ART" "${RUNNER[@]}" bash -c "$METHOD" < "$ART" >/dev/null 2>"$ERRF"
+    RC=$?
+    set -e
+    rm -f "$ART"
+
+    if [ "$RC" -eq 0 ]; then
+      printf '  ✓ #%-4s %-14s validated   %s\n' "$AID" "$AGENT" "${CLAIM:0:44}"
+      record reproduced "" ""
+      REPRO=$((REPRO+1))
+    else
+      ERR="$(head -c 200 "$ERRF" | tr '\n' ' ')"
+      printf '  ✗ #%-4s %-14s FAILS VALIDATION (rc=%s)  %s\n' "$AID" "$AGENT" "$RC" "${CLAIM:0:30}"
+      record differs "" "validator exited $RC: $ERR"
+      DIFF=$((DIFF+1))
+    fi
+    rm -f "$ERRF"
+    continue
   fi
 
   OUT="$(mktemp)"; ERRF="$(mktemp)"

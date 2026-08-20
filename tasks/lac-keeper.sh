@@ -91,6 +91,19 @@ RELEASED="$(sq1 "UPDATE lac_tasks
               RETURNING id;" -v lease="$LEASE_MIN")" || exit 1
 N_REL=0; [ -n "$RELEASED" ] && N_REL="$(printf '%s\n' "$RELEASED" | grep -c .)"
 
+# ── (a2) reap stale standalone path holds ────────────────────────────────────
+# Same lease, same shape as (a) — a hold IS the claim (there is no separate
+# "declared but not yet claimed" state to fall back to the way a task has), so
+# a dead holder's path is simply released rather than reset to some other
+# state. Guarded because schema/022_path_claims.sql is an optional layer.
+N_REL_PATHS=0
+if [ -n "$(sq1 "SELECT to_regclass('public.lac_path_claims');" 2>/dev/null)" ]; then
+  RELEASED_PATHS="$(sq1 "DELETE FROM lac_path_claims
+                            WHERE heartbeat_at < now() - (:'lease' || ' minutes')::interval
+                        RETURNING path;" -v lease="$LEASE_MIN")" || RELEASED_PATHS=""
+  [ -n "$RELEASED_PATHS" ] && N_REL_PATHS="$(printf '%s\n' "$RELEASED_PATHS" | grep -c .)"
+fi
+
 # ── (b) deduplicated nag ─────────────────────────────────────────────────────
 OLD="$(sq1 "SELECT '#'||id||' ['||COALESCE(lane_tag,'no-lane')||' p'||priority||'] '||left(title,70)
               FROM lac_tasks
@@ -188,4 +201,4 @@ SUMMARY="$(sq1 "SELECT 'open='||count(*) FILTER (WHERE state='open')
 # indistinguishable from real activity. That happened: sixteen test-run lines
 # landed in a soak log and looked like the keeper doing real work.
 DBNAME="$(sq1 'SELECT current_database()' 2>/dev/null || echo '?')"
-echo "$TS  db=$DBNAME ${SUMMARY:-open=? claimed=? blocked=? done=?} released=$N_REL $NAG_NOTE esc=$N_ESC" >> "$LOG"
+echo "$TS  db=$DBNAME ${SUMMARY:-open=? claimed=? blocked=? done=?} released=$N_REL holds_reaped=$N_REL_PATHS $NAG_NOTE esc=$N_ESC" >> "$LOG"

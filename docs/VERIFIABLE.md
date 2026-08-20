@@ -33,18 +33,44 @@ was followed.
 Only re-derivation by someone else does that. So the number worth looking at is
 not "is it hashed" but **how many independent peers have reproduced it**.
 
-## exact vs recorded — the distinction that keeps this honest
+## exact vs validated vs recorded — the distinction that keeps this honest
 
 | | means | `lac verify` |
 |---|---|---|
-| `--exact` | the method is deterministic; re-run it and you get the same bytes | actually re-runs and compares |
-| *(default)* `recorded` | the output is pinned and unalterable, but nobody claims a re-run reproduces it | reports `unverifiable` |
+| `--exact` | the method is deterministic; re-run it and you get the same bytes | re-runs from scratch and compares the hash |
+| `--validate` | the artefact isn't re-derived, it's applied and checked — a patch, a config, a migration | writes the stored bytes out, runs the method against them, checks the exit code |
+| *(default)* `recorded` | the output is pinned and unalterable, but nobody claims a re-run or a re-application confirms it | reports `unverifiable` |
 
 Ask a model to summarise a paper twice and you get two different hashes. That is
 not fraud, it is what a sampler does. Marking such an output `--exact` would make
 verification fail for an honest reason — worse than not claiming it at all. So
 the default is the modest one, and `--exact` without a `--method` is refused
 outright: without a method there is nothing for anyone to re-run.
+
+`--run` collapses `--output`/`--stdin`, `--method` and `--exact` into one step —
+it executes the command itself, hashes stdout, and records that same command as
+the method:
+
+```bash
+lac attest 41 --run "./score.py" --inputs candidates.csv,score.py \
+  --claim "signal-to-noise ranking of the 3 windows"
+```
+
+`--validate` is for a patch, not a computation — the fix lives in the artefact,
+and "does it work" means applying it, not re-generating it:
+
+```bash
+lac attest 52 --output getv-fix.patch \
+  --validate "cd repo && git apply - && ./run-tests.sh" \
+  --claim "fixes the double-swap on concurrent regen"
+
+lac verify 52
+#   ✓ #52  alice  validated   fixes the double-swap on concurrent regen
+```
+
+A scratch build directory a concurrent run overwrote is not a hazard for the
+patch itself once it is attested — the bytes are pinned in `lac_artifacts`
+regardless of what happens to the file on disk.
 
 ## Three verdicts, all recorded
 

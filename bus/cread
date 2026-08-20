@@ -4,6 +4,9 @@
 #   cread #channel        one channel
 #   cread #channel 42     only messages newer than id 42 (for polling loops)
 #   cread --json          machine-readable
+#   cread --findings      only structured findings (see csend --finding), worst severity first
+#   cread --severity warn only findings at this severity or worse
+#   cread --file <path>   only findings tagged with this file (exact match)
 set -u
 SELF="${BASH_SOURCE[0]}"
 while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
@@ -13,20 +16,70 @@ while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *
 lac_parse_flags "$@"
 set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
 
+# See csend for why this is a column check, not to_regclass: lac_messages
+# predates 023_bus_findings.sql, so the table always exists — only the
+# columns tell you whether the CLI is ahead of the deployed schema.
+HAS_FINDING_COLS=1
+lac_column_exists lac_messages is_finding || HAS_FINDING_COLS=0
+
+FINDINGS=0; SEVERITY=""; FILE=""; REST=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --findings) FINDINGS=1; shift ;;
+    --severity) SEVERITY="${2:-}"; FINDINGS=1; shift 2 ;;
+    --file)     FILE="${2:-}"; FINDINGS=1; shift 2 ;;
+    *) REST+=("$1"); shift ;;
+  esac
+done
+set -- ${REST[@]+"${REST[@]}"}
+
+if [ "$FINDINGS" = 1 ] && [ "$HAS_FINDING_COLS" = 0 ]; then
+  echo "✗ --findings/--severity/--file need columns schema/023_bus_findings.sql adds — apply it:" >&2
+  echo "    psql \"\$LAC_DSN\" -f schema/023_bus_findings.sql" >&2
+  echo "  (run \`lac doctor\` to see everything the schema is behind on)" >&2
+  exit 3
+fi
+
 CH=""
 if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; shift; fi
 SINCE="${1:-0}"
 lac_is_int "$SINCE" || { echo "✗ 'since' must be a message id (got: $SINCE)" >&2; exit 1; }
 
-# One query covers both cases: an empty :chan means "no channel filter".
+# One query covers both cases: an empty :chan means "no channel filter". Worse-
+# or-equal severity uses the same ordinal lac_v_bus_findings sorts by, so
+# --severity warn also returns critical, not just exact matches.
 WHERE="(:'chan' = '' OR channel = :'chan') AND id > :since"
-if [ "${LAC_JSON:-0}" = 1 ]; then
-  sqj "SELECT id, at, sender, channel, msg FROM lac_messages WHERE $WHERE ORDER BY id" \
-      -v chan="$CH" -v since="$SINCE"
+[ "$FINDINGS" = 1 ] && WHERE="$WHERE AND is_finding"
+[ -n "$FILE" ] && WHERE="$WHERE AND file = :'file'"
+if [ -n "$SEVERITY" ]; then
+  WHERE="$WHERE AND CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END
+                 <= CASE :'sev' WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END"
+fi
+ORDER="id"
+[ "$FINDINGS" = 1 ] && ORDER="CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, id"
+
+# Plain chat stays exactly the five columns it always was — in JSON too, so a
+# schema behind on 023 doesn't take plain --json down with the findings
+# columns it never asked for. The severity/file columns only earn their width
+# when you asked to look at findings.
+if [ "${LAC_JSON:-0}" = 1 ] && [ "$HAS_FINDING_COLS" = 1 ]; then
+  sqj "SELECT id, at, sender, channel, is_finding, severity, file, msg
+         FROM lac_messages WHERE $WHERE ORDER BY $ORDER" \
+      -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY"
+elif [ "${LAC_JSON:-0}" = 1 ]; then
+  sqj "SELECT id, at, sender, channel, msg FROM lac_messages WHERE $WHERE ORDER BY $ORDER" \
+      -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY"
+elif [ "$FINDINGS" = 1 ]; then
+  sq "SELECT id, to_char(at,'HH24:MI:SS') AS t, sender, channel,
+             COALESCE(severity,'-') AS sev, COALESCE(file,'-') AS file, msg
+        FROM lac_messages
+       WHERE $WHERE
+       ORDER BY $ORDER;" \
+     -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY" -P pager=off
 else
   sq "SELECT id, to_char(at,'HH24:MI:SS') AS t, sender, channel, msg
         FROM lac_messages
        WHERE $WHERE
-       ORDER BY id;" \
-     -v chan="$CH" -v since="$SINCE" -P pager=off
+       ORDER BY $ORDER;" \
+     -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY" -P pager=off
 fi
