@@ -54,6 +54,36 @@ deny "--run and --output together are rejected"   lac attest "$T1" --run "true" 
 deny "a failing --run command is refused"         lac attest "$T1" --run "exit 7" --claim x
 eq  "the failed run left no new attestation"      "3" "$(q "SELECT count(*) FROM lac_attestations WHERE task_id=$T1;")"
 
+suite "--validate: apply-and-check instead of re-derive"
+printf 'diff --git a/x b/x\n+PATCHED\n' > "$W/fix.patch"
+cat > "$W/apply_and_check.sh" <<'EOF'
+#!/usr/bin/env bash
+grep -q PATCHED "$LAC_ARTIFACT" && grep -q PATCHED
+EOF
+chmod +x "$W/apply_and_check.sh"
+ok "record a patch as validated" lac attest "$T1" --output "$W/fix.patch" \
+     --validate "$W/apply_and_check.sh" --claim "the getv-draw fix"
+A3="$(q "SELECT max(id) FROM lac_attestations;")"
+eq "kind is validated" "validated" "$(q "SELECT kind FROM lac_attestations WHERE id=$A3;")"
+LAC_NAME=erin lac verify "$A3" >/dev/null 2>&1
+eq "a peer validates it" "1" \
+   "$(q "SELECT count(*) FROM lac_verifications WHERE attestation_id=$A3 AND verdict='reproduced';")"
+
+# A patch whose own validator fails is DIFFERS, not a hash mismatch — there is
+# no fresh output to hash-compare for a validated attestation.
+printf 'not the marker' > "$W/bad.patch"
+ok "record a bad patch as validated too" lac attest "$T1" --output "$W/bad.patch" \
+     --validate "$W/apply_and_check.sh" --claim "a fix that does not apply"
+A4="$(q "SELECT max(id) FROM lac_attestations;")"
+LAC_NAME=erin lac verify "$A4" >/dev/null 2>&1
+eq "a failing validator is recorded as differs" "1" \
+   "$(q "SELECT count(*) FROM lac_verifications WHERE attestation_id=$A4 AND verdict='differs';")"
+eq "and the attestation reads DISPUTED" "DISPUTED" "$(q "SELECT standing FROM lac_v_provenance WHERE id=$A4;")"
+
+deny "--validate and --exact together are rejected" \
+   lac attest "$T1" --output "$W/fix.patch" --validate "true" --exact --claim x
+deny "--validate needs content" lac attest "$T1" --validate "true" --claim x
+
 suite "BYTES COME BACK"
 lac attest get "$H1" > "$W/roundtrip.csv"
 shell_ok "the artefact round-trips byte-for-byte" "cmp -s '$W/scores.csv' '$W/roundtrip.csv'"

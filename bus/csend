@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # csend — post a message to the fleet bus.
 #   csend [#channel] "message"        (channel defaults to #general)
+#   csend [#channel] --finding --file <path> --severity info|warn|critical "message"
+#     Tags the post as a structured finding rather than prose to scroll past —
+#     see lac_v_bus_findings and `cread --findings`. --file/--severity alone
+#     also count as --finding; the flag exists for a fileless, severity-less
+#     finding that still shouldn't read as idle chat.
 # Identify yourself with LAC_NAME (e.g. export LAC_NAME=ada-researcher).
 set -u
 SELF="${BASH_SOURCE[0]}"
@@ -10,15 +15,36 @@ while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *
 
 CH="general"
 if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; shift; fi
-M="$*"
-[ -z "$M" ] && { echo 'usage: csend [#channel] "message"' >&2; exit 1; }
+
+FINDING=0; FILE=""; SEVERITY=""; ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --finding)  FINDING=1; shift ;;
+    --file)     FILE="${2:-}"; FINDING=1; shift 2 ;;
+    --severity) SEVERITY="${2:-}"; FINDING=1; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+M="${ARGS[*]-}"
+[ -z "$M" ] && {
+  echo 'usage: csend [#channel] ["--finding"] ["--file <path>"] ["--severity info|warn|critical"] "message"' >&2
+  exit 1; }
+if [ -n "$SEVERITY" ]; then
+  case "$SEVERITY" in
+    info|warn|critical) ;;
+    *) echo "✗ --severity must be info, warn or critical (got '$SEVERITY')" >&2; exit 1 ;;
+  esac
+fi
 lac_need_name || exit 3
 
 # RETURNING sender, and report THAT — not what we asked for. In team mode the
 # server overwrites the sender with the connected role, so echoing $LAC_NAME
 # would cheerfully tell you the message went out under a name it did not.
-ACTUAL="$(sq1 "INSERT INTO lac_messages(sender,msg,channel) VALUES (:'s', :'m', :'c') RETURNING sender;" \
-             -v s="$LAC_NAME" -v m="$M" -v c="$CH")" || exit 1
+ACTUAL="$(sq1 "INSERT INTO lac_messages(sender,msg,channel,is_finding,file,severity)
+              VALUES (:'s', :'m', :'c', :'f'::boolean, NULLIF(:'file',''), NULLIF(:'sev',''))
+              RETURNING sender;" \
+             -v s="$LAC_NAME" -v m="$M" -v c="$CH" \
+             -v f="$([ "$FINDING" = 1 ] && echo t || echo f)" -v file="$FILE" -v sev="$SEVERITY")" || exit 1
 [ -z "$ACTUAL" ] && { echo "✗ send failed" >&2; exit 1; }
 if [ "$ACTUAL" != "$LAC_NAME" ]; then
   echo "✓ sent as $ACTUAL to #$CH"
@@ -26,3 +52,7 @@ if [ "$ACTUAL" != "$LAC_NAME" ]; then
 else
   echo "✓ sent as $ACTUAL to #$CH"
 fi
+if [ "$FINDING" = 1 ]; then
+  printf '  finding%s%s\n' "${SEVERITY:+  severity=$SEVERITY}" "${FILE:+  file=$FILE}"
+fi
+exit 0

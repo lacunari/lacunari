@@ -124,6 +124,9 @@ psql "$LAC_DSN" -q -f "$REPO/schema/019_merge.sql" >/dev/null; ok "three-way mer
 psql "$LAC_DSN" -q -f "$REPO/schema/020_land_locks.sql" >/dev/null; ok "land locks"
 psql "$LAC_DSN" -q -f "$REPO/schema/021_goal_kind.sql" >/dev/null; ok "goal kind"
 psql "$LAC_DSN" -q -f "$REPO/schema/022_path_claims.sql" >/dev/null; ok "standalone path claims"
+psql "$LAC_DSN" -q -f "$REPO/schema/023_bus_findings.sql" >/dev/null; ok "bus findings"
+psql "$LAC_DSN" -q -f "$REPO/schema/024_validated_attestations.sql" >/dev/null; ok "validated attestations"
+psql "$LAC_DSN" -q -f "$REPO/schema/025_finding_contradictions.sql" >/dev/null; ok "finding contradictions"
 psql "$LAC_DSN" -q -f "$REPO/schema/views.sql"     >/dev/null; ok "reporting views"
 
 # ── 3. CLIs ──────────────────────────────────────────────────────────────────

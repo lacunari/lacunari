@@ -34,6 +34,32 @@ not_contains "channel filter excludes" "elsewhere" "$(cread '#general')"
 not_contains "since-id filters out older messages" "hello world" "$(cread '#general' 99999)"
 contains "cwho lists the sender"  "tester" "$(cwho 60)"
 
+suite "STRUCTURED FINDINGS ON THE BUS"
+ok "plain chat is unaffected" csend "#general" "just talking, nothing structured"
+eq "and is not a finding" "0" "$(q "SELECT count(*) FROM lac_messages WHERE msg='just talking, nothing structured' AND is_finding;")"
+
+ok "a finding with file and severity" \
+   csend "#getv" --file "src/game/bg.c" --severity critical "double-swap on concurrent regen"
+eq "is_finding is set"  "1" "$(q "SELECT is_finding::int FROM lac_messages WHERE msg LIKE 'double-swap%';")"
+eq "file is recorded"   "src/game/bg.c" "$(q "SELECT file FROM lac_messages WHERE msg LIKE 'double-swap%';")"
+eq "severity is recorded" "critical" "$(q "SELECT severity FROM lac_messages WHERE msg LIKE 'double-swap%';")"
+
+ok "a bare --finding with no file or severity" csend "#getv" --finding "a conceptual finding, no file"
+eq "still counts as a finding" "1" "$(q "SELECT is_finding::int FROM lac_messages WHERE msg LIKE 'a conceptual%';")"
+
+deny "an unknown severity is rejected" csend "#getv" --severity nonsense "x"
+
+contains "cread --findings shows the structured ones" "double-swap" "$(cread --findings)"
+not_contains "cread --findings excludes plain chat" "just talking" "$(cread --findings)"
+contains "cread --file filters by file" "double-swap" "$(cread --file src/game/bg.c)"
+not_contains "and excludes the fileless finding" "a conceptual finding" "$(cread --file src/game/bg.c)"
+contains "cread --severity warn also returns critical" "double-swap" "$(cread --severity warn)"
+
+eq "lac_v_bus_findings lists it"  "1" "$(q "SELECT count(*) FROM lac_v_bus_findings WHERE file='src/game/bg.c';")"
+# The view's own ordering (no ORDER BY override needed) puts critical first,
+# ahead of the fileless finding which has no severity at all.
+eq "and orders critical first"    "double-swap on concurrent regen" "$(q "SELECT msg FROM lac_v_bus_findings LIMIT 1;")"
+
 suite "TASK QUEUE"
 out="$(ctask add research "first task" "some detail" 3)"
 contains "ctask add reports an id" "#1" "$out"

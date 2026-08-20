@@ -136,7 +136,12 @@ case "$CMD" in
                        -- table (lac_goals), so it has no relation of its own
                        -- for this existence-based check to key on — omitted
                        -- rather than shown as a false positive.
-                       ('path claims', 'lac_path_claims',   '022_path_claims.sql')
+                       ('path claims', 'lac_path_claims',   '022_path_claims.sql'),
+                       ('bus findings', 'lac_v_bus_findings', '023_bus_findings.sql'),
+                       -- 024_validated_attestations.sql only alters an
+                       -- existing table/view, same false-positive problem as
+                       -- 021_goal_kind.sql above — omitted for the same reason.
+                       ('contradictions', 'lac_v_goal_contradictions', '025_finding_contradictions.sql')
                      ) AS v(name, rel, file)
                     WHERE to_regclass('public.' || rel) IS NULL;")"
     printf '    layers     %s\n' "$([ -z "$LAYERS" ] && echo 'all installed' || echo "not installed:")"

@@ -11,6 +11,9 @@
 #   lac goal tree <id>                the programme so far
 #   lac goal status [id]              progress, spend, findings
 #   lac goal finding <id> "…"         record what was learned
+#   lac goal finding <id> "…" --contradicts <finding-id>   flag a disagreement
+#   lac goal refute <finding-id> ["why"]      it turned out wrong
+#   lac goal corroborate <finding-id> ["why"] a second source confirms it
 #   lac goal fork <id> "<title>"     a second attempt: same criteria, no tasks
 #   lac goal compare <id>            competing attempts, side by side
 #   lac goal close <id> | abandon <id>
@@ -69,8 +72,9 @@ build_context() {
     -- Findings from this goal AND everything it was forked from. A fork that
     -- could not see what the original established would re-ask every question
     -- it already answered, which is the entire point of inheriting knowledge.
-    'findings', COALESCE((SELECT jsonb_agg(jsonb_build_object('summary', k.summary,
-                             'confidence', k.confidence, 'inherited', k.inherited) ORDER BY k.at DESC)
+    'findings', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', k.finding_id, 'summary', k.summary,
+                             'confidence', k.confidence, 'inherited', k.inherited,
+                             'contradicts_id', k.contradicts_id) ORDER BY k.at DESC)
                     FROM lac_v_goal_knowledge k
                    WHERE k.goal_id = (SELECT goal_id FROM lac_tasks WHERE id = :'t'::int)
                    LIMIT 20), '[]'::jsonb),
@@ -416,8 +420,16 @@ status)
   echo "── criteria ────────────────────────────────────────────────"
   sq "SELECT unnest(criteria) AS must_be_true FROM lac_goals WHERE id = :'g'::int;" -v g="$G"
   echo "── findings ────────────────────────────────────────────────"
-  sq "SELECT left(summary, 70) AS finding, confidence, by_whom
+  sq "SELECT id, left(summary, 60) AS finding, confidence, by_whom
         FROM lac_findings WHERE goal_id = :'g'::int ORDER BY at DESC LIMIT 15;" -v g="$G"
+  CONTRA="$(sq1 "SELECT count(*) FROM lac_v_goal_contradictions WHERE goal_id = :'g'::int;" -v g="$G" 2>/dev/null || echo 0)"
+  if [ "${CONTRA:-0}" != "0" ]; then
+    echo "── ⚠ unresolved contradictions ───────────────────────────────"
+    sq "SELECT finding_id AS a, left(finding,40) AS a_says, finding_by AS a_by,
+               contradicts_id AS b, left(contradicts,40) AS b_says, contradicts_by AS b_by
+          FROM lac_v_goal_contradictions WHERE goal_id = :'g'::int;" -v g="$G"
+    echo "  resolve with:  lac goal refute <id>  (whichever side turned out wrong)"
+  fi
   echo "── how this roadmap was reached ────────────────────────────"
   sq "SELECT planner, depth, accepted AS filed, to_char(at,'MM-DD HH24:MI') AS at
         FROM lac_plans WHERE goal_id = :'g'::int ORDER BY at DESC LIMIT 10;" -v g="$G"
@@ -427,22 +439,56 @@ status)
 
 finding)
   G="${1:-}"; S="${2:-}"
-  [ -z "$G" ] || [ -z "$S" ] && { echo 'usage: lac goal finding <goal-id> "<what was learned>" [--task N] [--doc HASH]' >&2; exit 1; }
+  [ -z "$G" ] || [ -z "$S" ] && {
+    echo 'usage: lac goal finding <goal-id> "<what was learned>" [--task N] [--doc HASH] [--contradicts <finding-id>]' >&2
+    exit 1; }
   shift 2 2>/dev/null || true
   lac_need_name || exit 3
-  TASK=""; DOC=""; CONF="reported"
+  TASK=""; DOC=""; CONF="reported"; CONTRADICTS=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --task)       TASK="${2:-}"; shift 2 ;;
-      --doc)        DOC="${2:-}";  shift 2 ;;
-      --confidence) CONF="${2:-reported}"; shift 2 ;;
+      --task)        TASK="${2:-}"; shift 2 ;;
+      --doc)         DOC="${2:-}";  shift 2 ;;
+      --confidence)  CONF="${2:-reported}"; shift 2 ;;
+      --contradicts) CONTRADICTS="${2:-}"; shift 2 ;;
       *) shift ;;
     esac
   done
-  sq1 "INSERT INTO lac_findings (goal_id, task_id, summary, doc_hash, confidence, by_whom)
-       VALUES (:'g'::int, NULLIF(:'t','')::int, :'s', NULLIF(:'d',''), :'c', :'w');" \
-      -v g="$G" -v t="$TASK" -v s="$S" -v d="$DOC" -v c="$CONF" -v w="$LAC_NAME" >/dev/null || exit 1
-  echo "  recorded — the next expansion of goal #$G will be shown this"
+  if [ -n "$CONTRADICTS" ]; then
+    lac_is_int "$CONTRADICTS" || { echo "✗ --contradicts needs a finding id" >&2; exit 1; }
+    [ -n "$(sq1 "SELECT 1 FROM lac_findings WHERE id = :'c'::int;" -v c="$CONTRADICTS")" ] \
+      || { echo "✗ no finding #$CONTRADICTS" >&2; exit 1; }
+  fi
+  FID="$(sq1 "INSERT INTO lac_findings (goal_id, task_id, summary, doc_hash, confidence, by_whom, contradicts_id)
+       VALUES (:'g'::int, NULLIF(:'t','')::int, :'s', NULLIF(:'d',''), :'c', :'w', NULLIF(:'k','')::bigint)
+       RETURNING id;" \
+      -v g="$G" -v t="$TASK" -v s="$S" -v d="$DOC" -v c="$CONF" -v w="$LAC_NAME" -v k="$CONTRADICTS")" || exit 1
+  echo "  recorded as finding #$FID — the next expansion of goal #$G will be shown this"
+  if [ -n "$CONTRADICTS" ]; then
+    echo "  ⚠ contradicts finding #$CONTRADICTS — listed in \`lac goal status $G\` until resolved:"
+    echo "    lac goal refute <id>       # whichever side turned out wrong"
+    echo "    lac goal corroborate <id>  # or confirm one side instead"
+  fi
+  exit 0 ;;
+
+refute|corroborate)
+  # The only way lac_findings.confidence ever changes after it's recorded —
+  # and, not incidentally, how an unresolved entry in lac_v_goal_contradictions
+  # (schema/025_finding_contradictions.sql) stops being listed: once either
+  # side of a pair is refuted, the view's own WHERE clause drops it. No
+  # separate "resolved" flag to set and forget.
+  FID="${1:-}"; WHY="${2:-}"
+  lac_is_int "${FID:-}" || { echo "usage: lac goal $CMD <finding-id> [\"why\"]" >&2; exit 1; }
+  lac_need_name || exit 3
+  NEWCONF="refuted"; [ "$CMD" = corroborate ] && NEWCONF="corroborated"
+  OUT="$(sq1 "UPDATE lac_findings
+                 SET confidence = :'c',
+                     detail = CASE WHEN NULLIF(:'w','') IS NULL THEN detail
+                                   ELSE COALESCE(detail,'') || E'\n\n[' || :'c' || ' by ' || :'by' || ': ' || :'w' || ']'
+                              END
+               WHERE id = :'f'::int
+           RETURNING id;" -v f="$FID" -v c="$NEWCONF" -v w="$WHY" -v by="$LAC_NAME")"
+  [ -n "$OUT" ] && echo "  finding #$FID marked $NEWCONF" || { echo "✗ no finding #$FID" >&2; exit 1; }
   exit 0 ;;
 
 close|abandon)
@@ -456,6 +502,6 @@ close|abandon)
   exit 0 ;;
 
 *)
-  sed -n '2,18p' "$SELF" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$SELF" | sed 's/^# \{0,1\}//'
   exit 1 ;;
 esac

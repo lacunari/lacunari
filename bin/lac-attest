@@ -6,6 +6,8 @@
 #                       --inputs data.csv --exact
 #   lac attest <task> --stdin --claim "..."     < some-output
 #   lac attest <task> --run "./score.py data.csv" --inputs data.csv --claim "..."
+#   lac attest <task> --output fix.patch --validate "cd repo && git apply - && npm test" \
+#                       --claim "the getv-draw fix"
 #
 #   lac attest show <task|hash>       what was claimed, and who has checked it
 #   lac attest lineage <hash>         what this was derived from
@@ -18,15 +20,25 @@
 # of it. Cannot be combined with --method (there would be two commands and no
 # way to know which one verify should trust) or with --output/--stdin.
 #
-# ── exact vs recorded ────────────────────────────────────────────────────────
+# ── exact vs validated vs recorded ───────────────────────────────────────────
 # --exact says the method is DETERMINISTIC: run it again on the same inputs and
 # you get the same bytes. `lac verify` will actually re-run it and compare.
 #
-# Without --exact the attestation is 'recorded': the output is pinned and cannot
-# be edited afterwards, but nobody is claiming a re-run would reproduce it. A
-# model call is almost always this. Marking a sampled model output --exact would
-# make verification fail for an honest reason, which is worse than not claiming
-# it — so the default is the modest one.
+# --validate is for something you don't re-derive, you APPLY and check: a
+# patch, a config change, a migration. The artifact is pinned exactly like any
+# other attestation, but `lac verify` writes the STORED bytes out and runs
+# METHOD against them (patch on stdin, path in $LAC_ARTIFACT), then checks the
+# exit code — not a hash comparison, because the validating command's normal
+# output is not the thing being reproduced. A handover note in prose is the
+# only place this lived before; a scratch object a concurrent build overwrote
+# nearly took a real fix down with it, saved only by that note existing.
+#
+# Without --exact/--validate the attestation is 'recorded': the output is
+# pinned and cannot be edited afterwards, but nobody is claiming a re-run or a
+# re-application would confirm it. A model call is almost always this. Marking
+# a sampled model output --exact would make verification fail for an honest
+# reason, which is worse than not claiming it — so the default is the modest
+# one.
 #
 # ── what a hash does and does not prove ──────────────────────────────────────
 # It proves the bytes are unchanged. It does not prove they are correct, and it
@@ -102,20 +114,21 @@ esac
 
 # ── record ───────────────────────────────────────────────────────────────────
 TASK="${1:-}"; shift 2>/dev/null || true
-OUTPUT=""; CLAIM=""; METHOD=""; INPUTS=""; KIND="recorded"; URI=""; MEDIA=""; RUN=""
+OUTPUT=""; CLAIM=""; METHOD=""; INPUTS=""; KIND="recorded"; URI=""; MEDIA=""; RUN=""; VALIDATE=""
 FROM_STDIN=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --output)  OUTPUT="${2:-}"; shift 2 ;;
-    --stdin)   FROM_STDIN=1; shift ;;
-    --run)     RUN="${2:-}"; shift 2 ;;
-    --claim)   CLAIM="${2:-}"; shift 2 ;;
-    --method)  METHOD="${2:-}"; shift 2 ;;
-    --inputs)  INPUTS="${2:-}"; shift 2 ;;
-    --uri)     URI="${2:-}"; shift 2 ;;
-    --media)   MEDIA="${2:-}"; shift 2 ;;
-    --exact)   KIND="exact"; shift ;;
-    -h|--help) sed -n '2,38p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --output)   OUTPUT="${2:-}"; shift 2 ;;
+    --stdin)    FROM_STDIN=1; shift ;;
+    --run)      RUN="${2:-}"; shift 2 ;;
+    --validate) VALIDATE="${2:-}"; shift 2 ;;
+    --claim)    CLAIM="${2:-}"; shift 2 ;;
+    --method)   METHOD="${2:-}"; shift 2 ;;
+    --inputs)   INPUTS="${2:-}"; shift 2 ;;
+    --uri)      URI="${2:-}"; shift 2 ;;
+    --media)    MEDIA="${2:-}"; shift 2 ;;
+    --exact)    KIND="exact"; shift ;;
+    -h|--help)  sed -n '2,47p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -133,9 +146,25 @@ if [ -n "$RUN" ]; then
   KIND="exact"
 fi
 
+if [ -n "$VALIDATE" ]; then
+  [ "$KIND" = "exact" ] && {
+    echo "✗ --validate and --exact/--run are different kinds — pick one" >&2
+    echo "  --exact: METHOD reproduces these exact bytes from scratch" >&2
+    echo "  --validate: METHOD checks these stored bytes (e.g. applies a patch, runs tests)" >&2
+    exit 1; }
+  [ -n "$METHOD" ] && [ "$METHOD" != "$VALIDATE" ] && {
+    echo "✗ --validate already supplies the method — drop --method or drop --validate" >&2; exit 1; }
+  METHOD="$VALIDATE"
+  KIND="validated"
+fi
+
 if [ "$KIND" = "exact" ] && [ -z "$METHOD" ]; then
   echo "✗ --exact promises the result is re-derivable, so it needs --method" >&2
   echo "  (without a method there is nothing for anyone to re-run)" >&2
+  exit 1
+fi
+if [ "$KIND" = "validated" ] && [ -z "$OUTPUT" ] && [ "$FROM_STDIN" != 1 ]; then
+  echo "✗ --validate needs the thing being validated: --output <file> or --stdin" >&2
   exit 1
 fi
 
@@ -232,7 +261,11 @@ printf '  output   %s  (%s bytes, %s)\n' "${HASH:0:16}…" "$SIZE" "$MEDIA"
 [ -n "$SIG" ] && printf '  signed   yes\n'
 if [ "$KIND" = "exact" ]; then
   printf '  kind     exact — anyone can check it:  lac verify %s\n' "$AID"
+elif [ "$KIND" = "validated" ]; then
+  printf '  kind     validated — anyone can check it:  lac verify %s\n' "$AID"
+  printf '           (verify applies these bytes and runs the method; exit code decides)\n'
 else
   printf '  kind     recorded — pinned and unalterable, but not re-derivable\n'
-  printf '           (add --method and --exact if the method is deterministic)\n'
+  printf '           (add --method and --exact if the method is deterministic,\n'
+  printf '            or --validate if it is applied and checked instead)\n'
 fi

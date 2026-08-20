@@ -144,6 +144,18 @@ Findings go into the next context pack. Without them the fleet re-asks the same
 question forever — and *with* them, each round of work makes the next round
 better informed. That loop is the reason to build the web before the planner.
 
+Two branches sometimes learn opposite things — that took a third agent and
+hours to catch once, because nothing surfaced the disagreement:
+
+```bash
+lac goal finding 1 "the port never wired retrace at all" --contradicts 4
+```
+
+`lac goal status` lists it under unresolved contradictions until someone
+settles it — `lac goal refute <id>` or `lac goal corroborate <id>` — which
+also updates the finding's `confidence`, so a contradiction resolving is the
+same fact whether you're reading `lac_findings` or `lac_v_goal_contradictions`.
+
 ## What stops a runaway
 
 This is the part that matters if you are going to point it at something large.

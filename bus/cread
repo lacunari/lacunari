@@ -4,6 +4,9 @@
 #   cread #channel        one channel
 #   cread #channel 42     only messages newer than id 42 (for polling loops)
 #   cread --json          machine-readable
+#   cread --findings      only structured findings (see csend --finding), worst severity first
+#   cread --severity warn only findings at this severity or worse
+#   cread --file <path>   only findings tagged with this file (exact match)
 set -u
 SELF="${BASH_SOURCE[0]}"
 while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
@@ -13,20 +16,53 @@ while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *
 lac_parse_flags "$@"
 set -- ${LAC_ARGS[@]+"${LAC_ARGS[@]}"}
 
+FINDINGS=0; SEVERITY=""; FILE=""; REST=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --findings) FINDINGS=1; shift ;;
+    --severity) SEVERITY="${2:-}"; FINDINGS=1; shift 2 ;;
+    --file)     FILE="${2:-}"; FINDINGS=1; shift 2 ;;
+    *) REST+=("$1"); shift ;;
+  esac
+done
+set -- ${REST[@]+"${REST[@]}"}
+
 CH=""
 if [[ "${1:-}" == \#* ]]; then CH="${1#\#}"; shift; fi
 SINCE="${1:-0}"
 lac_is_int "$SINCE" || { echo "✗ 'since' must be a message id (got: $SINCE)" >&2; exit 1; }
 
-# One query covers both cases: an empty :chan means "no channel filter".
+# One query covers both cases: an empty :chan means "no channel filter". Worse-
+# or-equal severity uses the same ordinal lac_v_bus_findings sorts by, so
+# --severity warn also returns critical, not just exact matches.
 WHERE="(:'chan' = '' OR channel = :'chan') AND id > :since"
+[ "$FINDINGS" = 1 ] && WHERE="$WHERE AND is_finding"
+[ -n "$FILE" ] && WHERE="$WHERE AND file = :'file'"
+if [ -n "$SEVERITY" ]; then
+  WHERE="$WHERE AND CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END
+                 <= CASE :'sev' WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END"
+fi
+ORDER="id"
+[ "$FINDINGS" = 1 ] && ORDER="CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, id"
+
+# Plain chat stays exactly the five columns it always was. The severity/file
+# columns only earn their width when you asked to look at findings — otherwise
+# every ordinary message would carry two columns of blank.
 if [ "${LAC_JSON:-0}" = 1 ]; then
-  sqj "SELECT id, at, sender, channel, msg FROM lac_messages WHERE $WHERE ORDER BY id" \
-      -v chan="$CH" -v since="$SINCE"
+  sqj "SELECT id, at, sender, channel, is_finding, severity, file, msg
+         FROM lac_messages WHERE $WHERE ORDER BY $ORDER" \
+      -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY"
+elif [ "$FINDINGS" = 1 ]; then
+  sq "SELECT id, to_char(at,'HH24:MI:SS') AS t, sender, channel,
+             COALESCE(severity,'-') AS sev, COALESCE(file,'-') AS file, msg
+        FROM lac_messages
+       WHERE $WHERE
+       ORDER BY $ORDER;" \
+     -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY" -P pager=off
 else
   sq "SELECT id, to_char(at,'HH24:MI:SS') AS t, sender, channel, msg
         FROM lac_messages
        WHERE $WHERE
-       ORDER BY id;" \
-     -v chan="$CH" -v since="$SINCE" -P pager=off
+       ORDER BY $ORDER;" \
+     -v chan="$CH" -v since="$SINCE" -v file="$FILE" -v sev="$SEVERITY" -P pager=off
 fi
